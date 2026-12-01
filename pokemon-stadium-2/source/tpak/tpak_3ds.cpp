@@ -855,4 +855,28 @@ void flush_all(bool force) {
         g_status = msg;
     }
 }
+
+// Native GB Tower (tpak_3ds.h). A halted clock is passed as running from now.
+bool with_cart(int port, CartFn fn, void* user) {
+    if (port < 0 || port >= port_count) return false;
+    Guard lock(g_mutex);
+    const Port& p = g_ports[port];
+    if (!p.configured || p.cart.rom.size() < 0x150) return false;
+    const Cart& c = p.cart;
+    fn(user, c.rom.data(), c.rom.size(), c.ram.data(), c.ram.size(), Rtc::now() - c.rtc.counter(), c.rtc.present);
+    return true;
+}
+bool put_ram(int port, const uint8_t* ram, size_t ram_size, int64_t rtc_base) {
+    if (port < 0 || port >= port_count) return false;
+    Guard lock(g_mutex);
+    Cart& c = g_ports[port].cart;
+    if (!g_ports[port].configured || c.ram.size() != ram_size) return false;
+    bool changed = false;
+    if (c.rtc.present && rtc_base != INT64_MIN && (c.rtc.halted_at >= 0 || c.rtc.base != rtc_base)) {
+        c.rtc.base = rtc_base; c.rtc.halted_at = -1; changed = true;
+    }
+    if (std::memcmp(c.ram.data(), ram, ram_size) != 0) { std::memcpy(c.ram.data(), ram, ram_size); changed = true; }
+    if (changed) c.touch();
+    return true;
+}
 }  // namespace tpak

@@ -72,6 +72,18 @@ std::string pak_text(const std::string& rom, const std::string& save, bool vc);
 struct PakInfo { bool present = false; int game = -1; char trainer[12] = {}; unsigned id = 0; bool vc = false; };
 PakInfo pak_info(int port);
 
+// Native GB Tower (gbn/gbnative_3ds.cpp, Gambatte). with_cart calls fn under the
+// cart lock with the Pak's ROM, save RAM and MBC3 clock (rtc_base: unix time
+// at which the counter read 0; has_rtc false without a clock); false = no cart.
+// put_ram copies the RAM played in Gambatte back into the cart, which becomes
+// dirty: flush_all saves it with the usual quiet time and checksum rule.
+using CartFn = void (*)(void* user, const uint8_t* rom, size_t rom_size, const uint8_t* ram, size_t ram_size,
+                        int64_t rtc_base, bool has_rtc);
+bool with_cart(int port, CartFn fn, void* user);
+// rtc_base: the clock as played there (unix time at counter 0; INT64_MIN = leave it),
+// so a clock set or reset in the game reaches the Pak and its .sav.
+bool put_ram(int port, const uint8_t* ram, size_t ram_size, int64_t rtc_base = INT64_MIN);
+
 // Exposed for the host test.
 enum class SaveKind { Unknown, Gen1, Gen2GS, Gen2Crystal };
 SaveKind save_kind(const uint8_t* rom, size_t rom_size);

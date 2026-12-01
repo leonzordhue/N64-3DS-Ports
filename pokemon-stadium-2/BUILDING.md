@@ -11,6 +11,7 @@
 | `source/platform/3ds/` | Ponto de entrada do 3DS (`main_3ds.cpp`), tela do Game Pak, CMake do port, ícone/banner |
 | `source/compat/` | Camada entre o código gerado e o runtime (fragmentos/overlays, tailcalls, interpretador MIPS de reserva) e os patches numerados em `compat/patches/` |
 | `source/tpak/` | Transfer Pak: cartuchos de Game Boy, saves `.sav` e saves do Virtual Console do 3DS |
+| `source/gbn/` | GB Tower nativa: Gambatte no lugar do emulador de GB da torre, camada Super Game Boy (`sgb_3ds.cpp`), filtros, tela grande, 2x |
 | `tools/N64Recomp-s2/` | Fork do N64Recomp usado para gerar o código (seções relocáveis, tabelas de salto, GB Tower) |
 | `patches/` | Diferenças aplicadas em cima do `N64ModernRuntime`, do `rt64-3ds` e do `pokemonStadiumGSRecomp` |
 
@@ -21,6 +22,7 @@
 * [pokemonStadiumGSRecomp](https://github.com/michiiik/pokemonStadiumGSRecomp) (clone recursivo): configuração do jogo (`game.toml`, símbolos, `register_overlays.cpp`).
 * [BanjoRecomp3D](https://github.com/oneup03/BanjoRecomp3D) (clone recursivo): traz o `lib/rt64-3ds`.
 * [N64ModernRuntime](https://github.com/N64Recomp/N64ModernRuntime), no commit que o BanjoRecomp3D fixa.
+* [gambatte-libretro](https://github.com/libretro/gambatte-libretro), commit `77f2567` (GB Tower nativa).
 
 ## Passos
 
@@ -32,11 +34,13 @@ git clone --recursive https://github.com/oneup03/BanjoRecomp3D.git
 git clone https://github.com/leonzordhue/N64-3DS-Ports.git ports && ln -s ports/pokemon-stadium-2 s2-3ds-repo
 mkdir -p s2-3ds/lib && cp -r s2-3ds-repo/source/* s2-3ds/
 git clone https://github.com/N64Recomp/N64ModernRuntime.git s2-3ds/lib/N64ModernRuntime
+git clone https://github.com/libretro/gambatte-libretro.git vendor/gambatte-libretro && git -C vendor/gambatte-libretro checkout 77f2567
 
 # 2. Patches
 git -C s2-3ds/lib/N64ModernRuntime apply ../../../s2-3ds-repo/patches/N64ModernRuntime.diff
 git -C BanjoRecomp3D/lib/rt64-3ds apply ../../../s2-3ds-repo/patches/rt64-3ds.diff
 git -C pokemonStadiumGSRecomp apply ../s2-3ds-repo/patches/pokemonStadiumGSRecomp.diff
+python3 s2-3ds/gbn/patch_gambatte.py vendor/gambatte-libretro   # gancho do Super Game Boy no P1 do Gambatte
 
 # 3. A sua ROM (US, z64, SHA-1 d8343e69a7dc63b869cf6361d87cde64444281d3)
 cp /caminho/da/sua/rom.z64 pokemonStadiumGSRecomp/baserom.z64
@@ -52,6 +56,7 @@ for t in aspMain.ps2.us.toml rsp/gbTowerMain.us.rev1.toml rsp/gbTowerColorMain.u
 done
 python3 ../s2-3ds-repo/tools/strip_watchdog.py rsp/s2c/gbTowerS2*.cpp   # tira o watchdog/pc_trail (mais rápido)
 python3 ../s2-3ds-repo/tools/p58_ai_hook.py generated   # som do jogo de GB na GB Tower
+python3 ../s2-3ds/gbn/patch_generated.py generated       # a torre chama o Gambatte (GB Tower nativa)
 cd ..
 mkdir -p s2-3ds/rsp-up && cp pokemonStadiumGSRecomp/rsp/*.cpp s2-3ds/rsp-up/   # confira o output_file_path de cada toml
 
@@ -62,6 +67,7 @@ cmake -S s2-3ds/platform/3ds -B s2-3ds/build-3ds -G Ninja -DCMAKE_BUILD_TYPE=Rel
       -DCMAKE_TOOLCHAIN_FILE=$R/cmake/devkitARM-3ds.cmake \
       -DS2_GAME_DIR=$HOME/stadium2-3ds/pokemonStadiumGSRecomp -DRT64_3DS_DIR=$R
 ninja -C s2-3ds/build-3ds
+ninja -C s2-3ds/build-3ds PokemonStadium2Recompiled3DS_cia   # a .cia tem alvo próprio
 ```
 
 Saída: `s2-3ds/build-3ds/PokemonStadium2Recompiled3DS.3dsx` e `.cia`.
@@ -69,5 +75,5 @@ Saída: `s2-3ds/build-3ds/PokemonStadium2Recompiled3DS.3dsx` e `.cia`.
 ## Observações
 * Os patches de `source/compat/patches/` estão numerados na ordem em que entraram. Os que já estão incorporados aos arquivos de `source/` não precisam ser aplicados de novo; eles ficam como histórico.
 * O código do port compila os `generated/funcs_*.c` em `-Os` para caber na memória do New 3DS; os ucodes do RSP (`rsp-up/`, `rsp/s2c/`) vão em `-O3`.
-* Rode o `p58_ai_hook.py` de novo sempre que regenerar o `generated/`.
+* Rode o `p58_ai_hook.py` e o `gbn/patch_generated.py` de novo sempre que regenerar o `generated/`. Os dois scripts podem rodar mais de uma vez sem estragar nada.
 * Não faça commit da ROM, do `generated/`, do `rsp-up/` nem de saves (o `.gitignore` já bloqueia).

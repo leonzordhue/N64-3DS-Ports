@@ -344,20 +344,22 @@ index eb134f9..eed89e0 100644
      // in-between frames get eye targets of their own (two more 240x400
      // colour + depth buffers: 1125 KB of VRAM at RGBA8/D16, taken last and
 diff --git a/src/renderer/rt64_3ds_context.cpp b/src/renderer/rt64_3ds_context.cpp
-index 5914095..3e5f997 100644
+index 5914095..1f3daee 100644
 --- a/src/renderer/rt64_3ds_context.cpp
 +++ b/src/renderer/rt64_3ds_context.cpp
-@@ -27,6 +27,9 @@
+@@ -27,6 +27,11 @@
  #include "rt64_3ds_stereo.h"
  #include "rt64_3ds_shbin.h"
  #include "ultramodern/extensions.h"
 +// D66 v2 [Proton]: svcGetSystemTick of the last GB Tower task (s2-3ds main_3ds.cpp). Weak: a game without it (Banjo)
 +// sees a null address and the VI blit keeps its old rule.
 +extern "C" uint64_t s2_gb_task_tick_now() __attribute__((weak));   // 0106 [Proton]: s2-3ds main_3ds.cpp
++// s2-3ds native GB Tower (gbn/gbnative_3ds.cpp): Gambatte's picture and where it goes, or null. Weak: other games none.
++extern "C" const uint16_t* s2_gbn_overlay(int* x, int* y, int* w, int* h) __attribute__((weak));
  
  extern "C" void C3Di_UpdateContext(void);
  // citro3d's own frame split (internal, exported): closes the commands
-@@ -34,6 +37,16 @@ extern "C" void C3Di_UpdateContext(void);
+@@ -34,6 +39,16 @@ extern "C" void C3Di_UpdateContext(void);
  extern "C" bool C3Di_SplitFrame(u32** pBuf, u32* pSize);
  extern "C" void C3Di_RenderQueueWaitDone(void);   // citro3d (internal, exported): waits out every frame queued
  
@@ -374,7 +376,7 @@ index 5914095..3e5f997 100644
  namespace {
  
  constexpr uint32_t kVboVerts = 65536;
-@@ -455,7 +468,82 @@ public:
+@@ -455,7 +470,90 @@ public:
      bool update_config(const ultramodern::renderer::GraphicsConfig&, const ultramodern::renderer::GraphicsConfig&) override { return true; }
      void enable_instant_present() override {}
      void send_dummy_workload(uint32_t fb_address) { (void)fb_address; }
@@ -419,6 +421,11 @@ index 5914095..3e5f997 100644
 +        const GSPGPU_FramebufferFormat fmt = gfxGetScreenFormat(GFX_TOP);
 +        const int bpp = (int)gspGetBytesPerPixel(fmt);
 +        const int eyes = gfxIs3D() ? 2 : 1;
++        // s2-3ds native GB Tower: Gambatte's last picture (160x144 RGB565) over the
++        // tower's Game Boy screen, at its (62,48) in the 320-wide frame. The tower
++        // keeps redrawing its old picture there; overlaying at the blit avoids the fight.
++        int gx = 0, gy = 0, gw = 0, gh = 0;   // up to the whole frame (an SGB border)
++        const uint16_t* gbn = (s2_gbn_overlay != nullptr && src_w == 320) ? s2_gbn_overlay(&gx, &gy, &gw, &gh) : nullptr;
 +        for (int e = 0; e < eyes; e++) {
 +            u16 fw = 0, fh = 0;
 +            u8* fb = gfxGetFramebuffer(GFX_TOP, e ? GFX_RIGHT : GFX_LEFT, &fw, &fh);   // 240 rows per column, 400 columns
@@ -428,7 +435,10 @@ index 5914095..3e5f997 100644
 +                u8* col = fb + (size_t)x * 240 * bpp;
 +                for (int y = 0; y < 240; y++) {
 +                    uint32_t r = 0, g = 0, b = 0;
-+                    if (sx >= 0 && sx < out_w && y < out_h) {
++                    if (gbn != nullptr && sx >= gx && sx < gx + gw && y >= gy && y < gy + gh) {
++                        const uint16_t p = gbn[(y - gy) * gw + (sx - gx)];   // RGB565
++                        r = ((p >> 11) & 31u) << 3; g = ((p >> 5) & 63u) << 2; b = (p & 31u) << 3;
++                    } else if (sx >= 0 && sx < out_w && y < out_h) {
 +                        const uint32_t a = origin + (uint32_t)(((y * step) * src_w + sx * step) * bpp_src);
 +                        if (bpp_src == 2) {
 +                            const uint16_t p = *(const uint16_t*)(rdram_ + ((a ^ 2u) & 0x00FFFFFEu));   // MEM_H byte order
@@ -458,7 +468,7 @@ index 5914095..3e5f997 100644
      // Runs on the gfx thread when the runtime quits: let the GPU finish what
      // it was given and give citro3d's hooks and queues back before the
      // process closes (C3D_Fini waits for the render queue).
-@@ -474,6 +562,7 @@ public:
+@@ -474,6 +572,7 @@ public:
      float get_resolution_scale() const override { return 1.0f; }
  
      void send_dl(const OSTask* task) override {
@@ -466,7 +476,7 @@ index 5914095..3e5f997 100644
          if (!ok_ || g_quitting) return;
          // Hold the game while the GPU is away (it would only run ahead unseen)
          // or a prompt has it paused.
-@@ -796,6 +885,10 @@ public:
+@@ -796,6 +895,10 @@ public:
              g_stats.late_frames = (int)late_;
              g_stats.max_gap_ms = max_gap_;
              late_ = 0;
@@ -477,7 +487,7 @@ index 5914095..3e5f997 100644
              max_gap_ = 0;
              // Times per list drawn (the frame cap's passed-over lists apart).
              const uint32_t drawn = dl_count_ - passed_count_;
-@@ -1144,6 +1237,8 @@ public:
+@@ -1144,6 +1247,8 @@ public:
          return present ? ReadOutcome::Drawn : ReadOutcome::NotDrawn;
      }
      void tell_parsed(uint32_t data_ptr, ReadOutcome read) {
@@ -486,7 +496,7 @@ index 5914095..3e5f997 100644
          ultramodern::extensions::on_displaylist_parsed(data_ptr);
          // RenderDesc::early_drawn: and drawn, so a game that waits for that
          // before its next frame does not wait for the screen below too. With
-@@ -1387,6 +1482,12 @@ private:
+@@ -1387,6 +1492,12 @@ private:
              flush_dcache(white_.data, 8 * 8 * 2);
              C3D_TexSetFilter(&white_, GPU_NEAREST, GPU_NEAREST);
          }
@@ -499,7 +509,7 @@ index 5914095..3e5f997 100644
  
          // The snapshot texture: the 240x400 colour buffer copied whole into
          // a 256x512 RGBA8 texture (same tiling, rows padded), for the game's
-@@ -1466,6 +1567,7 @@ private:
+@@ -1466,6 +1577,7 @@ private:
              }
              interp_.set_gbi(desc.gbi);
              interp_.set_render_to_texture(desc.render_to_texture);
@@ -507,7 +517,7 @@ index 5914095..3e5f997 100644
              interp_.set_sample_drawn_frame(desc.sample_drawn_frame);
              interp_.set_primary_world_instance(desc.primary_world_instance);
              interp_.set_unify_world_depth(desc.unify_world_depth);
-@@ -1663,8 +1765,13 @@ private:
+@@ -1663,8 +1775,13 @@ private:
          // rectangle becomes the eyes' clear value, and is not drawn.
          u32 clear_value = eye_clear_;
          const int fill_skip = (!offscreen_frame && fill_clear_) ? leading_fill(sfd, &clear_value) : -1;
@@ -522,7 +532,7 @@ index 5914095..3e5f997 100644
              draw_on(cur_eye_[0]);
          }
          cur_target_ = offscreen_frame ? -2 : -1;
-@@ -1726,7 +1833,8 @@ private:
+@@ -1726,7 +1843,8 @@ private:
          if (pass == 1) {
              // The right eye: same records, same state, the other shift.
              tl_split = svcGetSystemTick();
@@ -532,7 +542,7 @@ index 5914095..3e5f997 100644
              draw_on(cur_eye_[1]);
              cur_target_ = -1;
              frame_viewport_ = false;
-@@ -2918,6 +3026,7 @@ private:
+@@ -2918,6 +3036,7 @@ private:
      // beats a random number: a stipple of the alpha's density (Goemon's lists
      // set it) that the alpha test alone (alpha > 0) drew solid; blending by
      // alpha is its average, at a blend's cost.
@@ -540,7 +550,7 @@ index 5914095..3e5f997 100644
      static bool draw_blends(const rt64_3ds::DrawRecord& d) {
          const uint32_t l = d.othermode_l, cyc = (d.othermode_h >> 20) & 3;
          if ((l & 3) == 3) return true;
-@@ -2926,6 +3035,16 @@ private:
+@@ -2926,6 +3045,16 @@ private:
          const uint32_t b2 = (cyc == 1) ? ((l >> 16) & 3) : ((l >> 18) & 3);
          return force_bl && m2 == 1 && (b2 == 0 || b2 == 1);
      }
@@ -557,7 +567,7 @@ index 5914095..3e5f997 100644
  
      // fallbacks: counts the draws whose combiner is inexact (null: don't).
      void apply_state(const rt64_3ds::DrawRecord& d, size_t index, int* fallbacks) {
-@@ -2960,7 +3079,19 @@ private:
+@@ -2960,7 +3089,19 @@ private:
              else if (d.tex[t].valid && d.tex[t].rtt >= 0) {
                  // An off-screen image drawn on the GPU (this frame or earlier).
                  RttTarget& rt = rtt_[d.tex[t].rtt];
@@ -578,7 +588,7 @@ index 5914095..3e5f997 100644
                      if (&rt.tex != last_tex_[t]) {
                          C3D_TexBind(t, &rt.tex);
                          last_tex_[t] = &rt.tex; last_tex_param_[t] = 0xFFFFFFFEu;
-@@ -2990,9 +3121,14 @@ private:
+@@ -2990,9 +3131,14 @@ private:
                      bound = true;
                  }
              }
@@ -596,7 +606,7 @@ index 5914095..3e5f997 100644
              }
          }
          if (us != last_us_ || vs != last_vs_) {
-@@ -3086,6 +3222,10 @@ private:
+@@ -3086,6 +3232,10 @@ private:
          // what copy-mode alpha compares test (the eye's alpha is whatever
          // the combiner put out).
          if (frame_viewport_) wmask = (GPU_WRITEMASK)(wmask & ~GPU_WRITE_ALPHA);
@@ -607,7 +617,7 @@ index 5914095..3e5f997 100644
          // Strictly nearer, as RT64 has it (LESS; nearer is larger here): a
          // surface drawn again exactly over itself loses. DK64's Galleon gold
          // stacks draw each top twice, textured and then untextured on the
-@@ -3137,6 +3277,10 @@ private:
+@@ -3137,6 +3287,10 @@ private:
          // The original game's own full-width scissor is stretched to the wide
          // screen: the patched projection already fills it.
          if (d.scissor[0] <= 0 && d.scissor[2] >= geo_.w) { x0 = 0; x1 = 400; }
@@ -618,7 +628,7 @@ index 5914095..3e5f997 100644
          if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0; if (x1 > 400) x1 = 400; if (y1 > 240) y1 = 240;
          // Mtx_OrthoTilt maps screen y = 0 to framebuffer x = 240 and the
          // screen's left edge to framebuffer y = 400: both axes run backwards.
-@@ -3459,6 +3603,7 @@ public:
+@@ -3459,6 +3613,7 @@ public:
  
      // cm is the tile's cms/cmt: bit 0 G_TX_MIRROR, bit 1 G_TX_CLAMP.
      static GPU_TEXTURE_WRAP_PARAM wrap_mode(uint8_t cm, uint8_t mask, uint16_t size) {
@@ -626,7 +636,7 @@ index 5914095..3e5f997 100644
          if (mask == 0 || (cm & 2)) return GPU_CLAMP_TO_EDGE;
          if ((1u << mask) != size) return GPU_CLAMP_TO_EDGE;
          return (cm & 1) ? GPU_MIRRORED_REPEAT : GPU_REPEAT;
-@@ -3852,6 +3997,45 @@ public:
+@@ -3852,6 +4007,45 @@ public:
                  if (frame_.draws[i].screen == 0 && rt64_3ds::stretch_tint_quad(frame_.draws[i], frame_.verts.data(), geo_)) tint_[i] = 1;
              }
          }
@@ -672,7 +682,7 @@ index 5914095..3e5f997 100644
          if (!sf.on) return;
          const rt64_3ds::Vtx3ds* verts = frame_.verts.data();
          // RenderDesc::infinity_rect_cover_zoom. The vertices are recorded
-@@ -4005,6 +4189,8 @@ public:
+@@ -4005,6 +4199,8 @@ public:
              read_geo_ = rt64_3ds::ScreenGeometry::make(fs.w, fs.h, desc.display_aspect);
              interp_.set_screen(read_geo_);
              fprintf(stderr, "rt64-3ds: VI width %u: lists read at %dx%d from here\n", width, read_geo_.w, read_geo_.h);
@@ -681,7 +691,7 @@ index 5914095..3e5f997 100644
              return;
          }
          if (width != vi_width_logged_) {
-@@ -4077,36 +4263,84 @@ public:
+@@ -4077,36 +4273,84 @@ public:
          uint16_t w = 0, h = 0;
          C3D_Mtx proj{};
          uint32_t clear_frame = ~0u;
@@ -775,7 +785,7 @@ index 5914095..3e5f997 100644
              t.w = img.pot_w; t.h = img.pot_h;
              C3D_TexSetFilter(&t.tex, GPU_LINEAR, GPU_LINEAR);
              C3D_TexSetWrap(&t.tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-@@ -4122,9 +4356,15 @@ public:
+@@ -4122,9 +4366,15 @@ public:
              if (logged < 60) { logged++; fprintf(stderr, "rt64-3ds: frame %u draws into render texture %d\n", frames_, i); }
              // First draw into it this frame: a fresh depth buffer (the
              // colour is the game's own fill).
@@ -791,7 +801,7 @@ index 5914095..3e5f997 100644
          return &t;
      }
      struct RetiredRtt { C3D_RenderTarget* rt; C3D_Tex tex; };
-@@ -4132,6 +4372,34 @@ public:
+@@ -4132,6 +4382,34 @@ public:
      // Out of the frame, just before C3D_FrameBegin (which would wait for the
      // GPU anyway): render targets ensure_rtt replaced.
      void retire_rtt_targets() {
@@ -826,7 +836,7 @@ index 5914095..3e5f997 100644
          for (RetiredRtt& r : retired_rtt_) { C3D_RenderTargetDelete(r.rt); C3D_TexDelete(&r.tex); }
          retired_rtt_.clear();
      }
-@@ -4153,6 +4421,13 @@ public:
+@@ -4153,6 +4431,13 @@ public:
          if (tgt >= 0) {
              RttTarget* t = ensure_rtt(tgt);
              if (t == nullptr) return false;
@@ -840,7 +850,7 @@ index 5914095..3e5f997 100644
              draw_on(t->rt);
              C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, u_xform_, &t->proj);
          }
-@@ -4323,6 +4598,19 @@ public:
+@@ -4323,6 +4608,19 @@ public:
          u32 words = 0;
          if (C3Di_SplitFrame(&list, &words)) push_op(DeferredOp{ list, words, nullptr, C3D_CLEAR_ALL, 0 });
      }
@@ -860,7 +870,7 @@ index 5914095..3e5f997 100644
      void clear_target(C3D_RenderTarget* t, C3D_ClearBits bits, u32 color) {
          if (!deferring_) { C3D_RenderTargetClear(t, bits, color, 0); return; }
          // As citro3d queues a clear in a frame: at once, ahead of the
-@@ -4880,6 +5168,7 @@ public:
+@@ -4880,6 +5178,7 @@ public:
      uint8_t* capture_copy_ = nullptr;
      OSTask capture_task_{};
      C3D_Tex white_{};

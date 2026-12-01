@@ -2,7 +2,7 @@
 
 Port nativo do **Pokémon Stadium 2 (N64, versão americana)** para o **New Nintendo 3DS**, feito com recompilação estática ([N64: Recompiled](https://github.com/N64Recomp/N64Recomp)) e o runtime [rt64-3ds](https://github.com/oneup03/rt64-3ds). Não é um emulador: o código do jogo foi traduzido para rodar direto no processador do 3DS.
 
-### [Baixe a versão mais recente aqui](https://github.com/leonzordhue/N64-3DS-Ports/releases/tag/v0.7n)
+### [Baixe a versão mais recente aqui](https://github.com/leonzordhue/N64-3DS-Ports/releases/tag/v0.8)
 
 > **Este repositório e os releases NÃO contêm a ROM nem nenhum arquivo do jogo.**
 > Você precisa ter a sua própria cópia do Pokémon Stadium 2 (cartucho americano) e gerar a ROM dele.
@@ -33,7 +33,7 @@ Port nativo do **Pokémon Stadium 2 (N64, versão americana)** para o **New Nint
 | Transfer Pak (Pokémon do Red/Blue/Yellow/Gold/Silver/Crystal) | ✅ Funciona |
 | Música e efeitos sonoros | ✅ Funciona |
 | 3D estereoscópico | ✅ Funciona (ajuste no slider) |
-| **GB Tower** (jogar o Game Boy dentro do Stadium) | ✅ Funciona, com save real e som (testado com Red, Blue, Yellow, Gold, Silver e Crystal; pode ficar um pouco abaixo da velocidade normal) |
+| **GB Tower** (jogar o Game Boy dentro do Stadium) | ✅ Funciona a 60 fps, com som sem cortes, save real e relógio (Gold/Silver/Crystal). Red/Blue/Yellow com a moldura e as cores do Super Game Boy, como no N64 |
 
 A GB Tower usa as mesmas ROMs e saves de Game Boy do [Transfer Pak](#transfer-pak-pokémon-do-game-boy).
 
@@ -63,7 +63,7 @@ Para conferir no Windows (PowerShell): `Get-FileHash stadium2.z64 -Algorithm SHA
 Escolha **um** dos dois formatos do release:
 
 ### Opção A: `.cia` (aparece no menu HOME, recomendado)
-1. Baixe `PokemonStadium2-3DS.cia` na [página de releases](https://github.com/leonzordhue/N64-3DS-Ports/releases/tag/v0.7n).
+1. Baixe `PokemonStadium2-3DS.cia` na [página de releases](https://github.com/leonzordhue/N64-3DS-Ports/releases/tag/v0.8).
 2. Copie para qualquer pasta do cartão SD (ex.: `sdmc:/cias/`).
 3. No 3DS, abra o **FBI**, vá em *SD → cias*, selecione o arquivo e escolha **Install CIA**.
 
@@ -129,6 +129,16 @@ Mesmo esquema do port do Pokémon Stadium 1 para 3DS:
 
 Os botões podem ser trocados no menu do SELECT.
 
+**Na GB Tower**, enquanto o jogo de Game Boy roda:
+
+| 3DS | Função |
+|---|---|
+| X | Filtro de cor dos jogos de Game Boy (Red/Blue/Yellow): Original (Super Game Boy), Verde, GB Color, Pocket |
+| Y | Tela grande (sem moldura) |
+| C-Stick para a direita | Velocidade 2x (liga/desliga) |
+
+O filtro e a tela grande ficam gravados em `gbtower.cfg`. Opcional: com o boot ROM do Game Boy Color em `sdmc:/3ds/PokemonStadium2/gb/gbc_bios.bin` (2304 bytes), os jogos de GBC abrem com o logo do Game Boy Color.
+
 ## Perguntas frequentes
 
 #### Instalar só o `.cia` já funciona?
@@ -172,7 +182,6 @@ Não. Só nos modelos **New**.
 `sdmc:/3ds/PokemonStadium2/`. Faça backup dessa pasta antes de atualizar.
 
 ## Problemas conhecidos
-* **GB Tower:** o jogo de Game Boy pode rodar um pouco abaixo da velocidade normal, e a imagem do Game Boy pode pular quadros (o 3DS desenha sempre o quadro mais recente).
 * Minigames, Pokémon Academy e Laboratório foram pouco testados: avise se achar problema.
 
 ## Compilando
@@ -184,6 +193,9 @@ Não precisa compilar para jogar: use os arquivos dos [releases](https://github.
 * [rt64-3ds](https://github.com/oneup03/rt64-3ds) e [BanjoRecomp3D](https://github.com/oneup03/BanjoRecomp3D) (oneup03): runtime, renderizador e base dos ports para 3DS.
 * [pokemonStadiumGSRecomp](https://github.com/michiiik/pokemonStadiumGSRecomp) (michiiik): recompilação do Pokémon Stadium 2 para PC.
 * [PokemonStadiumRecomp](https://github.com/mstan/PokemonStadiumRecomp): referência para Transfer Pak e GB Tower.
+* [Stadium2-n3ds](https://github.com/davzzzd/Stadium2-n3ds) (davzzzd): a ideia da GB Tower nativa com Gambatte e os extras (filtros, tela grande, 2x).
+* [Gambatte](https://github.com/libretro/gambatte-libretro) (sinamas e libretro, GPLv2): emulador de Game Boy da GB Tower.
+* [SameBoy](https://github.com/LIJI32/SameBoy) (Lior Halphon, MIT): protocolo do Super Game Boy.
 * [devkitPro](https://devkitpro.org/) / libctru: toolchain do 3DS.
 
 Pokémon e Pokémon Stadium 2 são marcas da Nintendo, Creatures e GAME FREAK. Este é um projeto de fãs, sem fins lucrativos e sem ligação com essas empresas. Licença: GPL-3.0 (ver [COPYING](../COPYING)).

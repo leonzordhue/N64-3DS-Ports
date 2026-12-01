@@ -92,8 +92,26 @@ set_source_files_properties(
     "${S2_GAME_DIR}/rsp/s2c/gbTowerS2B.cpp"
     "${S2_GAME_DIR}/rsp/s2c/gbTowerS2A.cpp"
     PROPERTIES COMPILE_OPTIONS "-O3;-fno-strict-aliasing;-w")
+# Native GB Tower (gbn/gbnative_3ds.cpp): Gambatte (libretro/gambatte-libretro
+# 77f2567, GPLv2) without its libretro wrapper, as in davzzzd's Stadium2-n3ds.
+# The tower's loop calls it through gbn/patch_generated.py (run on generated/).
+set(S2_GAMBATTE_DIR "${S2_ROOT}/../vendor/gambatte-libretro/libgambatte" CACHE PATH "gambatte-libretro/libgambatte")
+set(S2_GAMBATTE_SOURCES)
+foreach(name bootloader cpu gambatte gambatte-memory initstate interrupter interruptrequester sound statesaver tima
+        video video_libretro mem/cartridge mem/cartridge_libretro mem/huc3 mem/memptrs mem/rtc
+        sound/channel1 sound/channel2 sound/channel3 sound/channel4 sound/duty_unit sound/envelope_unit sound/length_counter
+        video/ly_counter video/lyc_irq video/next_m0_time video/ppu video/sprite_mapper)
+    list(APPEND S2_GAMBATTE_SOURCES "${S2_GAMBATTE_DIR}/src/${name}.cpp")
+endforeach()
+add_library(gambatte STATIC ${S2_GAMBATTE_SOURCES})
+target_include_directories(gambatte PUBLIC "${S2_GAMBATTE_DIR}/include" PRIVATE "${S2_GAMBATTE_DIR}/src"
+    "${S2_GAMBATTE_DIR}/../common" "${S2_GAMBATTE_DIR}/libretro" "${S2_GAMBATTE_DIR}/libretro-common/include")
+target_compile_definitions(gambatte PUBLIC __LIBRETRO__ VIDEO_RGB565)
+target_compile_options(gambatte PRIVATE -O2 -w -fno-exceptions -fno-rtti "SHELL:-include cstdint" "SHELL:-include cstring")
+set_target_properties(gambatte PROPERTIES CXX_STANDARD 11)
+target_sources(PokemonStadium2Recompiled3DS PRIVATE "${S2_ROOT}/gbn/gbnative_3ds.cpp" "${S2_ROOT}/gbn/sgb_3ds.cpp")
 target_link_libraries(PokemonStadium2Recompiled3DS PRIVATE
-    recomp_3ds rt64_3ds RecompiledFuncs ultramodern librecomp citro3d ctru m)
+    recomp_3ds rt64_3ds RecompiledFuncs ultramodern librecomp gambatte citro3d ctru m)
 target_link_options(PokemonStadium2Recompiled3DS PRIVATE "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/PokemonStadium2Recompiled3DS.map")
 # s2-3ds P10: Game_DoCopyProtection reads the cart at 0xB0000E38; no kseg1 ROM mirror on the 3DS (see main_3ds.cpp)
 target_link_options(PokemonStadium2Recompiled3DS PRIVATE "-Wl,--wrap=func_80064C20")
