@@ -1,0 +1,532 @@
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=lib' a/include/recomp.h b/include/recomp.h
+--- a/include/recomp.h	2026-01-17 01:58:46.000000000 -0400
++++ b/include/recomp.h	2026-11-23 10:04:37.833475420 -0400
+@@ -67,7 +67,33 @@
+ }
+ 
+ #else
+-#error "128-bit integer type not found"
++
++// No native 128-bit integer (32-bit targets such as the 3DS's ARM11): build the
++// 128-bit product from four 32x32->64 partial products.
++static inline void DMULTU(uint64_t a, uint64_t b, uint64_t* lo64, uint64_t* hi64) {
++    uint64_t a_lo = (uint32_t)a, a_hi = a >> 32;
++    uint64_t b_lo = (uint32_t)b, b_hi = b >> 32;
++    uint64_t p0 = a_lo * b_lo;
++    uint64_t p1 = a_lo * b_hi;
++    uint64_t p2 = a_hi * b_lo;
++    uint64_t p3 = a_hi * b_hi;
++    uint64_t mid = (p0 >> 32) + (uint32_t)p1 + (uint32_t)p2;
++
++    *lo64 = (mid << 32) | (uint32_t)p0;
++    *hi64 = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
++}
++
++static inline void DMULT(int64_t a, int64_t b, int64_t* lo64, int64_t* hi64) {
++    // Two's complement: a = a_u - 2^64*[a<0], so the signed high word is the
++    // unsigned high word minus b_u when a is negative, and minus a_u when b is.
++    uint64_t lo, hi;
++    DMULTU((uint64_t)a, (uint64_t)b, &lo, &hi);
++    if (a < 0) hi -= (uint64_t)b;
++    if (b < 0) hi -= (uint64_t)a;
++    *lo64 = (int64_t)lo;
++    *hi64 = (int64_t)hi;
++}
++
+ #endif
+ 
+ static inline void DDIV(int64_t a, int64_t b, int64_t* quot, int64_t* rem) {
+@@ -81,10 +107,76 @@
+     *rem = a % b;
+ }
+ 
++// The register type. MIPS III registers are 64 bits wide, and the recompiled
++// code sign-extends every 32-bit result into them as the CPU does. A game whose
++// recompiled code has no 64-bit register instruction (doubleword arithmetic,
++// shifts, loads or stores of a register, dmtc1/dmfc1) only ever holds
++// sign-extended 32-bit values in them, so with RECOMP_GPR32 the registers are
++// 32 bits wide and the macros below see the same numbers; on a 32-bit host
++// (the 3DS's ARM11) that halves the context and makes each register operation
++// one instruction instead of two. Check the generated code before enabling it
++// (rt64-3ds: rt64_3ds_check_gpr32), and never on a host that loads mods: the
++// context layout is part of their ABI.
++#ifdef RECOMP_GPR32
++typedef uint32_t gpr;
++#else
+ typedef uint64_t gpr;
++#endif
++
++// RDRAM is shared with host threads (DMA, the RSP task, the VI and the
++// renderer). With RECOMP_VOLATILE_RDRAM every access is a real memory
++// access, as each MIPS load and store is, so the rdram/ctx parameters can be
++// declared restrict (context registers kept in host registers) without the
++// compiler caching RDRAM across polling loops.
++#ifdef RECOMP_VOLATILE_RDRAM
++#define RECOMP_RDRAM_V volatile
++#else
++#define RECOMP_RDRAM_V
++#endif
++
++// With RECOMP_RESTRICT_ARGS the generated functions declare rdram and ctx
++// restrict: nothing reaches the context through rdram nor RDRAM through
++// ctx, so the compiler may keep the context's registers in host registers
++// across stores to RDRAM instead of reloading them after every store (as it
++// must without, the code being built without strict aliasing). It needs
++// RECOMP_VOLATILE_RDRAM, or a loop polling RDRAM for another thread's write
++// could be hoisted.
++#ifdef RECOMP_RESTRICT_ARGS
++#ifndef RECOMP_VOLATILE_RDRAM
++#error "RECOMP_RESTRICT_ARGS needs RECOMP_VOLATILE_RDRAM"
++#endif
++#define RECOMP_RESTRICT __restrict
++#else
++#define RECOMP_RESTRICT
++#endif
+ 
++#ifdef RECOMP_GPR32
++#define SIGNED(val) \
++    ((int32_t)(val))
++#else
+ #define SIGNED(val) \
+     ((int64_t)(val))
++#endif
++#if defined(RECOMP_KUSEG_WINDOW)
++// Turok 2 3DS: KSEG0 no seu offset; KUSEG (TLB) numa janela logo depois da RDRAM (librecomp aloca as duas juntas).
++#ifndef RECOMP_KUSEG_WINDOW_BASE
++#define RECOMP_KUSEG_WINDOW_BASE 0x01000000u
++#endif
++#ifndef RECOMP_KUSEG_WINDOW_SIZE
++#define RECOMP_KUSEG_WINDOW_SIZE 0x01000000u
++#endif
++static inline uint32_t recomp_rdram_offset(uint32_t a) {
++    return (a & 0x80000000u) ? a - 0x80000000u : RECOMP_KUSEG_WINDOW_BASE + (a & (RECOMP_KUSEG_WINDOW_SIZE - 1));
++}
++#define RECOMP_RDRAM_OFFSET(addr) recomp_rdram_offset((uint32_t)(addr))
++#elif defined(RECOMP_GPR32)
++// An N64 address as its offset into rdram (32-bit wrap: 0x80xxxxxx -> xxxxxx).
++#define RECOMP_RDRAM_OFFSET(addr) \
++    ((uint32_t)(addr) - 0x80000000u)
++#else
++#define RECOMP_RDRAM_OFFSET(addr) \
++    ((addr) - 0xFFFFFFFF80000000)
++#endif
+ 
+ #define ADD32(a, b) \
+     ((gpr)(int32_t)((a) + (b)))
+@@ -93,23 +185,23 @@
+     ((gpr)(int32_t)((a) - (b)))
+ 
+ #define MEM_W(offset, reg) \
+-    (*(int32_t*)(rdram + ((((reg) + (offset))) - 0xFFFFFFFF80000000)))
++    (*(RECOMP_RDRAM_V int32_t*)(rdram + RECOMP_RDRAM_OFFSET(((reg) + (offset)))))
+ 
+ #define MEM_H(offset, reg) \
+-    (*(int16_t*)(rdram + ((((reg) + (offset)) ^ 2) - 0xFFFFFFFF80000000)))
++    (*(RECOMP_RDRAM_V int16_t*)(rdram + RECOMP_RDRAM_OFFSET(((reg) + (offset)) ^ 2)))
+ 
+ #define MEM_B(offset, reg) \
+-    (*(int8_t*)(rdram + ((((reg) + (offset)) ^ 3) - 0xFFFFFFFF80000000)))
++    (*(RECOMP_RDRAM_V int8_t*)(rdram + RECOMP_RDRAM_OFFSET(((reg) + (offset)) ^ 3)))
+ 
+ #define MEM_HU(offset, reg) \
+-    (*(uint16_t*)(rdram + ((((reg) + (offset)) ^ 2) - 0xFFFFFFFF80000000)))
++    (*(RECOMP_RDRAM_V uint16_t*)(rdram + RECOMP_RDRAM_OFFSET(((reg) + (offset)) ^ 2)))
+ 
+ #define MEM_BU(offset, reg) \
+-    (*(uint8_t*)(rdram + ((((reg) + (offset)) ^ 3) - 0xFFFFFFFF80000000)))
++    (*(RECOMP_RDRAM_V uint8_t*)(rdram + RECOMP_RDRAM_OFFSET(((reg) + (offset)) ^ 3)))
+ 
+ #define SD(val, offset, reg) { \
+-    *(uint32_t*)(rdram + ((((reg) + (offset) + 4)) - 0xFFFFFFFF80000000)) = (uint32_t)((gpr)(val) >> 0); \
+-    *(uint32_t*)(rdram + ((((reg) + (offset) + 0)) - 0xFFFFFFFF80000000)) = (uint32_t)((gpr)(val) >> 32); \
++    *(RECOMP_RDRAM_V uint32_t*)(rdram + RECOMP_RDRAM_OFFSET(((reg) + (offset) + 4))) = (uint32_t)((uint64_t)(val) >> 0); \
++    *(RECOMP_RDRAM_V uint32_t*)(rdram + RECOMP_RDRAM_OFFSET(((reg) + (offset) + 0))) = (uint32_t)((uint64_t)(val) >> 32); \
+ }
+ 
+ static inline uint64_t load_doubleword(uint8_t* rdram, gpr reg, gpr offset) {
+@@ -187,6 +279,7 @@
+     MEM_W(0, word_address) = masked_initial_value | shifted_input_value;
+ }
+ 
++#ifndef RECOMP_GPR32   // ldl/ldr/sdl/sdr hold doublewords in registers
+ static inline gpr do_ldl(uint8_t* rdram, gpr initial_value, gpr offset, gpr reg) {
+     // Calculate the overall address
+     gpr address = (offset + reg);
+@@ -260,6 +353,7 @@
+     MEM_W(0, dword_address + 4) = lo;
+     MEM_W(0, dword_address + 0) = hi;
+ }
++#endif   // RECOMP_GPR32
+ 
+ static inline uint32_t get_cop1_cs() {
+     uint32_t rounding_mode = 0;
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=lib' a/include/recompiler/context.h b/include/recompiler/context.h
+--- a/include/recompiler/context.h	2026-01-17 01:58:46.000000000 -0400
++++ b/include/recompiler/context.h	2026-11-23 10:06:31.501925399 -0400
+@@ -6,6 +6,7 @@
+ #include <cstdint>
+ #include <utility>
+ #include <vector>
++#include <set>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <filesystem>
+@@ -239,6 +240,10 @@
+         //// Only used by the CLI, TODO move this to a struct in the internal headers.
+         // A mapping of function name to index in the functions vector
+         std::unordered_map<std::string, size_t> functions_by_name;
++        // Every function the C output calls by name (CGenerator records them), so that funcs.h can declare the ones it
++        // doesn't define: the runtime's replacements and ignored functions. Without a declaration C guesses `int f()`,
++        // which x86-64 tolerates and WebAssembly turns into a trap when it links.
++        mutable std::set<std::string> called_functions;
+ 
+         //// Mod dependencies and their symbols
+         
+@@ -270,6 +275,9 @@
+ 
+         // Causes functions to print their name to the console the first time they're called.
+         bool trace_mode;
++        // With trace_mode: no TRACE_ENTRY or TRACE_RETURN in a simple leaf
++        // function (traces_function), which runs a bounded few instructions.
++        bool trace_skip_simple_leaves = false;
+ 
+         // Imports sections and function symbols from a provided context into this context's reference sections and reference functions.
+         bool import_reference_context(const Context& reference_context);
+@@ -390,6 +398,16 @@
+             return true;
+         }
+ 
++        // Gives a function's reference symbol a new name to call it by, keeping the name it is found by.
++        bool rename_reference_function(const std::string& symbol_name, const std::string& new_name) {
++            SymbolReference ref;
++            if (!find_regular_reference_symbol(symbol_name, ref) || !reference_symbols[ref.symbol_index].is_function) {
++                return false;
++            }
++            reference_symbols[ref.symbol_index].name = new_name;
++            return true;
++        }
++
+         const ReferenceSymbol& get_reference_symbol(uint16_t section_index, size_t symbol_index) const {
+             if (section_index == SectionImport) {
+                 return import_symbols[symbol_index].base;
+@@ -592,6 +610,10 @@
+     class Generator;
+     bool recompile_function(const Context& context, size_t function_index, std::ostream& output_file, std::span<std::vector<uint32_t>> static_funcs, bool tag_reference_relocs);
+     bool recompile_function_custom(Generator& generator, const Context& context, size_t function_index, std::ostream& output_file, std::span<std::vector<uint32_t>> static_funcs_out, bool tag_reference_relocs);
++    // Whether a function gets trace_mode's TRACE_ENTRY and TRACE_RETURN: with
++    // trace_skip_simple_leaves, not when it makes no call, never branches
++    // backwards, has no jump table and no hook.
++    bool traces_function(const Context& context, size_t function_index);
+ 
+     enum class ModSymbolsError {
+         Good,
+@@ -603,6 +625,10 @@
+ 
+     ModSymbolsError parse_mod_symbols(std::span<const char> data, std::span<const uint8_t> binary, const std::unordered_map<uint32_t, uint16_t>& sections_by_vrom, Context& context_out);
+     std::vector<uint8_t> symbols_to_bin_v1(const Context& mod_context);
++    // Identifies a mod's code: FNV-1a 64 of its mod_binary.bin and then its mod_syms.bin. A mod recompiled ahead of
++    // time (OfflineModRecomp --static) carries the hash of the files it was made from, and the runtime uses that code
++    // only for a mod whose files hash the same.
++    uint64_t mod_code_hash(std::span<const uint8_t> binary, std::span<const char> syms);
+     
+     inline bool is_manual_patch_symbol(uint32_t vram) {
+         // Zero-sized symbols between 0x8F000000 and 0x90000000 are manually specified symbols for use with patches.
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=lib' a/src/analysis.cpp b/src/analysis.cpp
+--- a/src/analysis.cpp	2026-01-17 01:58:46.000000000 -0400
++++ b/src/analysis.cpp	2026-11-23 10:06:31.501925399 -0400
+@@ -314,14 +314,33 @@
+             end_address = stats.jump_tables[i + 1].vram;
+         }
+ 
+-        // TODO this assumes that the jump table is in the same section as the function itself
+-        cur_jtbl.rom = cur_jtbl.vram + func.rom - func.vram;
++        // The jump table is read at the function's ROM offset, as if it were in the function's own section, unless
++        // another section loaded beside it holds its address: GoldenEye keeps every jump table in a .rodata section of
++        // its own. A section overlapping the function's in memory is an overlay that is never loaded with it (Rush 2049's
++        // two overlays share their addresses, and a table just past the end of one lies inside the other).
+         cur_jtbl.section_index = func.section_index;
++        uint32_t jtbl_rom_offset = func.rom - func.vram;
++        const N64Recomp::Section& func_section = context.sections[func.section_index];
++        if (cur_jtbl.vram < func_section.ram_addr || cur_jtbl.vram >= func_section.ram_addr + func_section.size) {
++            for (size_t section_index = 0; section_index < context.sections.size(); section_index++) {
++                const N64Recomp::Section& section = context.sections[section_index];
++                bool overlaps_func_section = section.ram_addr < func_section.ram_addr + func_section.size &&
++                    func_section.ram_addr < section.ram_addr + section.size;
++                if (!overlaps_func_section && cur_jtbl.vram >= section.ram_addr && cur_jtbl.vram < section.ram_addr + section.size) {
++                    cur_jtbl.section_index = static_cast<uint16_t>(section_index);
++                    jtbl_rom_offset = section.rom_addr - section.ram_addr;
++                    break;
++                }
++            }
++        }
++        cur_jtbl.rom = cur_jtbl.vram + jtbl_rom_offset;
+ 
+         while (vram < end_address) {
+             // Retrieve the current entry of the jump table
+-            // TODO same as above
+-            uint32_t rom_addr = vram + func.rom - func.vram;
++            uint32_t rom_addr = vram + jtbl_rom_offset;
++            if (rom_addr + sizeof(uint32_t) > context.rom.size()) {
++                break;
++            }
+             uint32_t jtbl_word = byteswap(*reinterpret_cast<const uint32_t*>(&context.rom[rom_addr]));
+ 
+             if (cur_jtbl.got_offset.has_value() && got_ram_addr.has_value()) {
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=lib' a/src/cgenerator.cpp b/src/cgenerator.cpp
+--- a/src/cgenerator.cpp	2026-01-17 01:58:46.000000000 -0400
++++ b/src/cgenerator.cpp	2026-11-23 10:05:01.158716097 -0400
+@@ -395,7 +395,7 @@
+ void N64Recomp::CGenerator::emit_function_start(const std::string& function_name, size_t func_index) const {
+     (void)func_index;
+     fmt::print(output_file,
+-        "RECOMP_FUNC void {}(uint8_t* rdram, recomp_context* ctx) {{\n"
++        "RECOMP_FUNC void {}(uint8_t* RECOMP_RESTRICT rdram, recomp_context* RECOMP_RESTRICT ctx) {{\n"
+         // these variables shouldn't need to be preserved across function boundaries, so make them local for more efficient output
+         "    uint64_t hi = 0, lo = 0, result = 0;\n"
+         "    int c1cs = 0;\n", // cop1 conditional signal
+@@ -460,10 +460,15 @@
+ }
+ 
+ void N64Recomp::CGenerator::emit_switch(const Context& recompiler_context, const JumpTable& jtbl, int reg) const {
+-    (void)recompiler_context;
+-    (void)reg;
+-    // TODO generate code to subtract the jump table address from the register's value instead.
+-    // Once that's done, the addend temp can be deleted to simplify the generator interface.
++    // The jump table load was turned into the address of the entry (see process_instruction),
++    // so the register holds the table's address plus the entry's offset. Take the offset from
++    // that rather than from the addend saved at the addu: a loop that steps the entry's address
++    // (instead of redoing the addu) would otherwise keep using the first entry. This matches
++    // LiveGenerator::emit_switch. Relocatable tables keep the addend.
++    if (!jtbl.got_offset.has_value() && !recompiler_context.sections[jtbl.section_index].relocatable) {
++        fmt::print(output_file, "switch (((uint32_t){} - 0x{:08X}u) >> 2) {{\n", gpr_to_string(reg), jtbl.vram);
++        return;
++    }
+     std::string jump_variable = fmt::format("jr_addend_{:08X}", jtbl.jr_vram);
+ 
+     fmt::print(output_file, "switch ({} >> 2) {{\n", jump_variable);
+@@ -478,8 +483,7 @@
+ }
+ 
+ void N64Recomp::CGenerator::emit_return(const Context& context, size_t func_index) const {
+-    (void)func_index;
+-    if (context.trace_mode) {
++    if (N64Recomp::traces_function(context, func_index)) {
+         fmt::print(output_file, "TRACE_RETURN()\n    ");
+     }
+     fmt::print(output_file, "return;\n");
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=lib' a/src/config.cpp b/src/config.cpp
+--- a/src/config.cpp	2026-01-17 01:58:46.000000000 -0400
++++ b/src/config.cpp	2026-11-23 10:03:24.896467679 -0400
+@@ -476,6 +476,10 @@
+             trace_mode = false;
+         }
+ 
++        // Leave trace mode's hooks out of simple leaf functions (optional)
++        std::optional<bool> trace_skip_simple_leaves_opt = input_data["trace_skip_simple_leaves"].value<bool>();
++        trace_skip_simple_leaves = trace_skip_simple_leaves_opt.value_or(false);
++
+         // Function reference symbols file (optional)
+         std::optional<std::string> func_reference_syms_file_opt = input_data["func_reference_syms_file"].value<std::string>();
+         if (func_reference_syms_file_opt.has_value()) {
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=lib' a/src/config.h b/src/config.h
+--- a/src/config.h	2026-01-17 01:58:46.000000000 -0400
++++ b/src/config.h	2026-11-23 10:03:24.896467679 -0400
+@@ -45,6 +45,7 @@
+         bool unpaired_lo16_warnings;
+         bool use_mdebug;
+         bool trace_mode;
++        bool trace_skip_simple_leaves;
+         bool allow_exports;
+         bool strict_patch_mode;
+         std::filesystem::path elf_path;
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=lib' a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp	2026-01-17 01:58:46.000000000 -0400
++++ b/src/main.cpp	2026-11-23 10:06:31.501994699 -0400
+@@ -124,6 +124,7 @@
+     // Write the file header
+     fmt::print(output_file,
+         "{}\n"
++        "#include \"funcs.h\"\n"
+         "\n",
+         recomp_include);
+ 
+@@ -480,6 +481,13 @@
+         config.recomp_include
+     );
+ 
++    // What funcs.h has declared, so that its end can declare what the output calls but doesn't define.
++    std::unordered_set<std::string> declared_funcs{};
++    auto declare_function = [&func_header_file, &declared_funcs](const std::string& name) {
++        fmt::print(func_header_file, "void {}(uint8_t* rdram, recomp_context* ctx);\n", name);
++        declared_funcs.insert(name);
++    };
++
+     std::vector<std::vector<uint32_t>> static_funcs_by_section{ context.sections.size() };
+ 
+     fmt::print("Working dir: {}\n", std::filesystem::current_path().string());
+@@ -512,9 +520,15 @@
+ 
+     // Rename any functions specified in the config file.
+     for (const std::string& renamed_func : config.renamed_funcs) {
++        // A patch's call to a base game function that the config renames (GoldenEye's strtol, which clashes with the C
++        // library's) goes through its reference symbol, so that is renamed too, keeping the name it is looked up by.
++        bool renamed_reference = context.rename_reference_function(renamed_func, renamed_func + "_recomp");
+         // Check if the specified function exists.
+         auto func_find = context.functions_by_name.find(renamed_func);
+         if (func_find == context.functions_by_name.end()) {
++            if (renamed_reference) {
++                continue;
++            }
+             // Function doesn't exist, present an error to the user instead of silently failing to rename it.
+             // This helps prevent typos in the config file or functions renamed between versions from causing issues.
+             exit_failure(fmt::format("Function {} is set as renamed in the config file but does not exist!", renamed_func));
+@@ -526,6 +540,7 @@
+ 
+     // Propogate the trace mode parameter.
+     context.trace_mode = config.trace_mode;
++    context.trace_skip_simple_leaves = config.trace_skip_simple_leaves;
+ 
+     // Apply any single-instruction patches.
+     for (const N64Recomp::InstructionPatch& patch : config.instruction_patches) {
+@@ -563,8 +578,8 @@
+         N64Recomp::Function& func = context.functions[func_find->second];
+         int32_t func_vram = func.vram;
+ 
+-        // Check that the function actually contains this vram address.
+-        if (patch.before_vram < func_vram || patch.before_vram >= func_vram + func.words.size() * sizeof(func.words[0])) {
++        // Check that the function actually contains this vram address (none: the function's entry).
++        if (patch.before_vram != 0 && (patch.before_vram < func_vram || patch.before_vram >= func_vram + func.words.size() * sizeof(func.words[0]))) {
+             exit_failure(fmt::format("Function {} has a function hook for vram 0x{:08X} but doesn't contain that vram address!", patch.func_name, (uint32_t)patch.before_vram));
+         }
+ 
+@@ -713,8 +728,7 @@
+         const auto& func = context.functions[i];
+ 
+         if (!func.ignored && func.words.size() != 0) {
+-            fmt::print(func_header_file,
+-                "void {}(uint8_t* rdram, recomp_context* ctx);\n", func.name);
++            declare_function(func.name);
+             bool result;
+             const auto& func_section = context.sections[func.section_index];
+             // Apply strict patch mode validation if enabled.
+@@ -761,8 +775,7 @@
+                 std::exit(EXIT_FAILURE);
+             }
+         } else if (func.reimplemented) {
+-            fmt::print(func_header_file,
+-                       "void {}(uint8_t* rdram, recomp_context* ctx);\n", func.name);
++            declare_function(func.name);
+         }
+     }
+ 
+@@ -829,8 +842,7 @@
+             );
+             const N64Recomp::Function& new_func = context.functions[new_func_index];
+ 
+-            fmt::print(func_header_file,
+-                       "void {}(uint8_t* rdram, recomp_context* ctx);\n", new_func.name);
++            declare_function(new_func.name);
+ 
+             bool result;
+             size_t prev_num_statics = static_funcs_by_section[new_func.section_index].size();
+@@ -1064,8 +1076,7 @@
+             for (const auto& manual_patch_sym_entry : manual_patch_syms) {
+                 fmt::print(overlay_file, "    {{ 0x{:08X}, {} }},\n", manual_patch_sym_entry.first, manual_patch_sym_entry.second);
+ 
+-                fmt::print(func_header_file,
+-                    "void {}(uint8_t* rdram, recomp_context* ctx);\n", manual_patch_sym_entry.second);
++                declare_function(manual_patch_sym_entry.second);
+             }
+             // Add a dummy element at the end to ensure the array has a valid length because C doesn't allow zero-size arrays.
+             fmt::print(overlay_file, "    {{ 0, NULL }}\n");
+@@ -1073,6 +1084,19 @@
+         }
+     }
+ 
++    // Declare what the output calls but doesn't define: the runtime's replacements of libultra functions, ignored
++    // functions, reference symbols and the event trigger. C lets such a call go undeclared and guesses `int f()`, which
++    // x86-64 tolerates and WebAssembly links to a trap.
++    for (const std::string& name : context.called_functions) {
++        if (!declared_funcs.contains(name)) {
++            declare_function(name);
++        }
++    }
++    // Events come from a mod's event symbols, or from the patches' own declared events (function_index_to_event_index).
++    if (!context.event_symbols.empty() || !function_index_to_event_index.empty()) {
++        fmt::print(func_header_file, "void recomp_trigger_event(uint8_t* rdram, recomp_context* ctx, uint32_t event_index);\n");
++    }
++
+     fmt::print(func_header_file,
+         "\n"
+         "#ifdef __cplusplus\n"
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=lib' a/src/mod_symbols.cpp b/src/mod_symbols.cpp
+--- a/src/mod_symbols.cpp	2026-01-17 01:58:46.000000000 -0400
++++ b/src/mod_symbols.cpp	2026-11-23 10:03:24.889600050 -0400
+@@ -508,8 +508,12 @@
+         return ModSymbolsError::CorruptSymbolFile;
+     }
+ 
+-    // Fill in the words for each function.
++    // Fill in the words for each function. With no binary given (a static
++    // build: the code is baked into the executable and the binary's bytes
++    // are streamed into RDRAM by the loader, never held in memory) the
++    // words stay unfilled; nothing recompiles them.
+     for (auto& cur_func : mod_context_out.functions) {
++        if (binary.empty()) break;
+         if (cur_func.rom + cur_func.words.size() * sizeof(cur_func.words[0]) > binary.size()) {
+             mod_context_out = {};
+             return ModSymbolsError::FunctionOutOfBounds;
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=lib' a/src/recompilation.cpp b/src/recompilation.cpp
+--- a/src/recompilation.cpp	2026-01-17 01:58:46.000000000 -0400
++++ b/src/recompilation.cpp	2026-11-23 10:07:25.286571014 -0400
+@@ -759,6 +759,41 @@
+     return true;
+ }
+ 
++bool N64Recomp::traces_function(const Context& context, size_t func_index) {
++    if (!context.trace_mode) {
++        return false;
++    }
++    if (!context.trace_skip_simple_leaves) {
++        return true;
++    }
++    const Function& func = context.functions[func_index];
++    if (func.stubbed || !func.function_hooks.empty()) {
++        return true;
++    }
++    // A call (jal, jalr, a linking branch), a tail call (a jump out of the
++    // function), a loop (a branch to itself or back) or a jr that isn't a
++    // return (a jump table) keeps the trace.
++    const uint32_t vram_end = func.vram + (uint32_t)func.words.size() * 4;
++    uint32_t vram = func.vram;
++    for (uint32_t word : func.words) {
++        rabbitizer::InstructionCpu instr(byteswap(word), vram);
++        if (instr.doesLink()) {
++            return true;
++        }
++        if (instr.getUniqueId() == rabbitizer::InstrId::UniqueId::cpu_jr && instr.GetO32_rs() != rabbitizer::Registers::Cpu::GprO32::GPR_O32_ra) {
++            return true;
++        }
++        if (instr.isBranch() || instr.getUniqueId() == rabbitizer::InstrId::UniqueId::cpu_j) {
++            const uint32_t target = (uint32_t)instr.getBranchVramGeneric();
++            if (target <= vram || target >= vram_end) {
++                return true;
++            }
++        }
++        vram += 4;
++    }
++    return false;
++}
++
+ template <typename GeneratorType>
+ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context& context, size_t func_index, std::ostream& output_file, std::span<std::vector<uint32_t>> static_funcs_out, bool tag_reference_relocs) {
+     const N64Recomp::Function& func = context.functions[func_index];
+@@ -767,7 +802,7 @@
+ 
+     generator.emit_function_start(func.name, func_index);
+ 
+-    if (context.trace_mode) {
++    if (N64Recomp::traces_function(context, func_index)) {
+         fmt::print(output_file,
+             "    TRACE_ENTRY()\n",
+             func.name);

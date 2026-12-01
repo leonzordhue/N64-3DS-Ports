@@ -1,0 +1,4432 @@
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/CMakeLists.txt b/librecomp/CMakeLists.txt
+--- a/librecomp/CMakeLists.txt	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/CMakeLists.txt	2026-11-23 10:03:25.114346900 -0400
+@@ -5,6 +5,9 @@
+ set(CMAKE_CXX_STANDARD_REQUIRED True)
+ set(CMAKE_CXX_EXTENSIONS OFF)
+ 
++option(RECOMP_NO_MODS "Build without the mod system (no live recompiler, mod loading or hot patching)" OFF)
++option(RECOMP_STATIC_MODS "Mod system for mods baked into the executable at build time (librecomp/static_mods.h), without the live recompiler or native code patching" OFF)
++
+ # Define the library
+ add_library(librecomp STATIC
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/ai.cpp"
+@@ -19,14 +22,8 @@
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/flash.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/heap.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/math_routines.cpp"
+-    "${CMAKE_CURRENT_SOURCE_DIR}/src/mods.cpp"
+-    "${CMAKE_CURRENT_SOURCE_DIR}/src/mod_events.cpp"
+-    "${CMAKE_CURRENT_SOURCE_DIR}/src/mod_hooks.cpp"
+-    "${CMAKE_CURRENT_SOURCE_DIR}/src/mod_manifest.cpp"
+-    "${CMAKE_CURRENT_SOURCE_DIR}/src/mod_config_api.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/overlays.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/pak.cpp"
+-    "${CMAKE_CURRENT_SOURCE_DIR}/src/patcher.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/pi.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/print.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp.cpp"
+@@ -38,6 +35,25 @@
+     "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/o1heap/o1heap/o1heap.c"
+ )
+ 
++if (RECOMP_NO_MODS)
++    target_sources(librecomp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/mods_stub.cpp")
++    target_compile_definitions(librecomp PUBLIC RECOMP_NO_MODS)
++else()
++    target_sources(librecomp PRIVATE
++        "${CMAKE_CURRENT_SOURCE_DIR}/src/mods.cpp"
++        "${CMAKE_CURRENT_SOURCE_DIR}/src/mod_events.cpp"
++        "${CMAKE_CURRENT_SOURCE_DIR}/src/mod_hooks.cpp"
++        "${CMAKE_CURRENT_SOURCE_DIR}/src/mod_manifest.cpp"
++        "${CMAKE_CURRENT_SOURCE_DIR}/src/mod_config_api.cpp"
++        "${CMAKE_CURRENT_SOURCE_DIR}/src/patcher.cpp"
++    )
++    if (RECOMP_STATIC_MODS)
++        # Only the mod symbol parser from the recompiler.
++        target_sources(librecomp PRIVATE "${PROJECT_SOURCE_DIR}/../N64Recomp/src/mod_symbols.cpp")
++        target_compile_definitions(librecomp PUBLIC RECOMP_STATIC_MODS)
++    endif()
++endif()
++
+ target_include_directories(librecomp PUBLIC
+     "${CMAKE_CURRENT_SOURCE_DIR}/include"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+@@ -61,7 +77,14 @@
+ endif()
+ 
+ add_subdirectory(${PROJECT_SOURCE_DIR}/../thirdparty/miniz ${CMAKE_CURRENT_BINARY_DIR}/miniz)
+-add_subdirectory(${PROJECT_SOURCE_DIR}/../N64Recomp ${CMAKE_CURRENT_BINARY_DIR}/N64Recomp EXCLUDE_FROM_ALL)
+-
+-target_link_libraries(librecomp PRIVATE ultramodern N64Recomp LiveRecomp)
++if (RECOMP_NO_MODS OR RECOMP_STATIC_MODS)
++    # Only the recompiler's headers are needed (overlays.cpp uses a constant
++    # from recompiler/context.h, and game.hpp includes recomp.h, so consumers
++    # need the path too); the live recompiler is not built.
++    target_include_directories(librecomp PUBLIC "${PROJECT_SOURCE_DIR}/../N64Recomp/include")
++    target_link_libraries(librecomp PRIVATE ultramodern)
++else()
++    add_subdirectory(${PROJECT_SOURCE_DIR}/../N64Recomp ${CMAKE_CURRENT_BINARY_DIR}/N64Recomp EXCLUDE_FROM_ALL)
++    target_link_libraries(librecomp PRIVATE ultramodern N64Recomp LiveRecomp)
++endif()
+ target_link_libraries(librecomp PUBLIC miniz)
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/include/librecomp/addresses.hpp b/librecomp/include/librecomp/addresses.hpp
+--- a/librecomp/include/librecomp/addresses.hpp	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/include/librecomp/addresses.hpp	2026-11-23 10:10:54.899638317 -0400
+@@ -6,10 +6,26 @@
+ #include "recomp.h"
+ 
+ namespace recomp {
+-    // 512GB (kseg0 size)
++#if defined(__3DS__)
++    // The 3DS commits all of this, so it is only the game's 8 MB, the patch RAM
++    // above it (RAMBASE 0x80801000 in the patches' linker script) and the
++    // recomp heap. RECOMP_MEM_SIZE_MB overrides it per game.
++#   ifndef RECOMP_MEM_SIZE_MB
++#       define RECOMP_MEM_SIZE_MB 16
++#   endif
++    constexpr size_t mem_size = (size_t)RECOMP_MEM_SIZE_MB * 1024ULL * 1024ULL;
++#   if defined(RECOMP_KUSEG_WINDOW)
++    static_assert(RECOMP_KUSEG_WINDOW_BASE == mem_size, "a janela KUSEG fica logo depois da RDRAM");
++    constexpr size_t allocation_size = mem_size + RECOMP_KUSEG_WINDOW_SIZE;
++#   else
++    constexpr size_t allocation_size = mem_size;
++#   endif
++#else
++    // 512MB (kseg0 size)
+     constexpr size_t mem_size = 512ULL * 1024ULL * 1024ULL;
+     // 4GB (the full address space)
+     constexpr size_t allocation_size = 4096ULL * 1024ULL * 1024ULL;
++#endif
+     // We need a place in rdram to hold the PI handles, so pick an address in extended rdram
+     constexpr int32_t cart_handle = 0x80800000;
+     constexpr int32_t drive_handle = (int32_t)(cart_handle + sizeof(OSPiHandle));
+@@ -17,7 +33,20 @@
+     constexpr int32_t flash_handle_end = (int32_t)(flash_handle + sizeof(OSPiHandle));
+     constexpr int32_t patch_rdram_start = 0x80801000;
+     static_assert(patch_rdram_start >= flash_handle_end);
++#if defined(__3DS__)
++    // Where the recomp heap starts when there are no mods: just past the
++    // patches' RAM. RECOMP_HEAP_START overrides it per game (it must sit above
++    // the patches' .bss end, which their link map reports).
++#   ifndef RECOMP_HEAP_START
++#       define RECOMP_HEAP_START 0x80A00000
++#   endif
++    constexpr int32_t heap_rdram_start = (int32_t)RECOMP_HEAP_START;
++    static_assert((uint32_t)heap_rdram_start - 0x80000000u < mem_size, "heap start outside RDRAM");
++    // Baked mods' sections (RECOMP_STATIC_MODS) go there, and the heap after them.
++    constexpr int32_t mod_rdram_start = heap_rdram_start;
++#else
+     constexpr int32_t mod_rdram_start = 0x81000000;
++#endif
+ 
+     // Flashram occupies the same physical address as sram, but that issue is avoided because libultra exposes
+     // a high-level interface for flashram. Because that high-level interface is reimplemented, low level accesses
+@@ -26,7 +55,12 @@
+     constexpr uint32_t rom_base = 0x10000000;
+     constexpr uint32_t drive_base = 0x06000000;
+ 
++#if defined(RECOMP_KUSEG_WINDOW)
++    // Abre [vaddr, vaddr + size) de KUSEG: na janela, sempre aberta (alocada com a RDRAM). False se passar dela.
++    bool make_kuseg_accessible(uint8_t* rdram, uint32_t vaddr, uint32_t size);
++#endif
+     void register_heap_exports();
++    uint32_t heap_rdram_address();
+     void init_heap(uint8_t* rdram, uint32_t address);
+     void* alloc(uint8_t* rdram, size_t size);
+     void free(uint8_t* rdram, void* mem);
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/include/librecomp/game.hpp b/librecomp/include/librecomp/game.hpp
+--- a/librecomp/include/librecomp/game.hpp	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/include/librecomp/game.hpp	2026-11-30 09:11:24.690545762 -0400
+@@ -95,6 +95,17 @@
+     std::span<const uint8_t> get_rom();
+     void do_rom_read(uint8_t* rdram, gpr ram_address, uint32_t physical_addr, size_t num_bytes);
+     void do_rom_pio(uint8_t* rdram, gpr ram_address, uint32_t physical_addr);
++    // A ROM read from storage as the game needs it instead of held in memory
++    // (a host with little memory): set before start. `open` opens the stored
++    // ROM and gives its size, `read` copies bytes out of it. Unset (the
++    // default), the ROM is loaded into memory whole.
++    struct RomStream {
++        bool (*open)(const std::filesystem::path& path, uint64_t* size);
++        void (*read)(uint64_t offset, uint8_t* dst, size_t size);
++    };
++    void set_rom_stream(const RomStream* stream);
++    const RomStream* get_rom_stream();
++    bool open_rom_stream(const std::filesystem::path& path);
+     const Version& get_project_version();
+ 
+     /// Specify the input configuration to the recomp runtime.
+@@ -127,6 +138,10 @@
+     void start(const Configuration& cfg);
+ 
+     SaveType get_save_type();
++    // Allows a host debug session to make save writes successful no-ops while
++    // preserving reads from the original save buffer.
++    void set_save_writes_enabled(bool enabled);
++    bool save_writes_enabled();
+     bool eeprom_allowed();
+     bool sram_allowed();
+     bool flashram_allowed();
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/include/librecomp/mods.hpp b/librecomp/include/librecomp/mods.hpp
+--- a/librecomp/include/librecomp/mods.hpp	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/include/librecomp/mods.hpp	2026-11-23 10:03:25.202964774 -0400
+@@ -28,6 +28,7 @@
+ #include "librecomp/sections.h"
+ #include "librecomp/overlays.hpp"
+ #include "librecomp/config.hpp"
++#include "librecomp/static_mods.h"
+ 
+ namespace N64Recomp {
+     class Context;
+@@ -50,12 +51,17 @@
+ struct std::hash<recomp::mods::HookDefinition>
+ {
+     std::size_t operator()(const recomp::mods::HookDefinition& def) const {
+-        // This hash packing only works if the resulting value is 64 bits.
+-        static_assert(sizeof(std::size_t) == 8);
+         // Combine the three values into a single 64-bit value.
+         // The lower 2 bits of a function address will always be zero, so pack
+         // the value of at_return into the lowest bit.
+-        return (size_t(def.section_rom) << 32) | size_t(def.function_vram) | size_t(def.at_return ? 1 : 0);
++        uint64_t packed = (uint64_t(def.section_rom) << 32) | uint64_t(def.function_vram) | uint64_t(def.at_return ? 1 : 0);
++        if constexpr (sizeof(std::size_t) == 8) {
++            return size_t(packed);
++        }
++        else {
++            // 32-bit hosts: fold the halves together.
++            return size_t(packed) ^ size_t(packed >> 32);
++        }
+     }
+ };
+ 
+@@ -129,6 +135,9 @@
+             OfflineModHooked,
+             NoSpecifiedApiVersion,
+             UnsupportedApiVersion,
++            NotBuiltIn,
++            BuiltInVersionMismatch,
++            NotInstrumented,
+         };
+ 
+         std::string error_to_string(CodeModLoadError);
+@@ -176,6 +185,12 @@
+             virtual ~ModFileHandle() = default;
+             virtual std::vector<char> read_file(const std::string& filepath, bool& exists) const = 0;
+             virtual bool file_exists(const std::string& filepath) const = 0;
++            // The file's bytes to `sink(opaque, file offset, bytes, count)` as they
++            // are read, never all in memory at once (a 42 MB mod binary on a
++            // console); `size` is the file's size. The sink returns false to stop
++            // early, which is not a failure. The default goes through read_file.
++            typedef bool (*Sink)(void* opaque, uint64_t file_offset, const void* bytes, size_t count);
++            virtual bool read_file_to(const std::string& filepath, Sink sink, void* opaque, bool& exists, uint64_t& size) const;
+         };
+ 
+         struct ZipModFileHandle final : public ModFileHandle {
+@@ -189,6 +204,7 @@
+ 
+             std::vector<char> read_file(const std::string& filepath, bool& exists) const final;
+             bool file_exists(const std::string& filepath) const final;
++            bool read_file_to(const std::string& filepath, Sink sink, void* opaque, bool& exists, uint64_t& size) const final;
+         };
+ 
+         struct LooseModFileHandle final : public ModFileHandle {
+@@ -224,6 +240,7 @@
+             bool runtime_toggleable;
+             bool enabled_by_default;
+             bool custom_gamemode;
++            std::filesystem::path mod_path;     // the mod's file (an .nrm) or folder
+         };
+ 
+         struct ModManifest {
+@@ -374,6 +391,7 @@
+             void set_mod_config_directory(const std::filesystem::path &path);
+             std::string get_latest_game_mode_id() const;
+             void set_latest_game_mode_id(const std::string& game_mode_id);
++            void set_session_excluded_mods(const std::unordered_set<std::string>& mod_ids);
+             ModContentTypeId register_content_type(const ModContentType& type);
+             bool register_container_type(const std::string& extension, const std::vector<ModContentTypeId>& content_types, bool requires_manifest);
+             ModContentTypeId get_code_content_type() const { return code_content_type_id; }
+@@ -398,6 +416,9 @@
+                 const std::unordered_map<recomp_func_t*, overlays::BasePatchedFunction>& base_patched_funcs,
+                 std::span<const uint8_t> decompressed_rom);
+             void dirty_mod_configuration_thread_process();
++            // The configuration thread's queue (no thread, nothing queued, on
++            // the 3DS: see the constructor).
++            template <typename T> void queue_config(T&& item);
+             void rebuild_mod_order_lookup();
+ 
+             static void on_code_mod_enabled(ModContext& context, const ModHandle& mod);
+@@ -416,6 +437,7 @@
+             std::unordered_set<std::string> mod_ids;
+             std::unordered_set<std::string> enabled_mods;
+             std::unordered_set<std::string> auto_enabled_mods;
++            std::unordered_set<std::string> session_excluded_mods;
+             std::unordered_map<std::string, DeprecatedMod> deprecated_mods;
+             std::unordered_map<recomp_func_t*, PatchData> patched_funcs;
+             std::unordered_map<std::string, size_t> loaded_mods_by_id;
+@@ -425,17 +447,21 @@
+             std::filesystem::path mod_config_directory;
+             mutable std::mutex mod_config_storage_mutex;
+             std::vector<size_t> loaded_code_mods;
++#ifndef RECOMP_STATIC_MODS
+             // Code handle for vanilla code that was regenerated to add hooks.
+             std::unique_ptr<LiveRecompilerCodeHandle> regenerated_code_handle;
+             // Code handle for base patched code that was regenerated to add hooks.
+             std::unique_ptr<LiveRecompilerCodeHandle> base_patched_code_handle;
++#endif
+             // Map of hook definition to the entry hook slot's index.
+             std::unordered_map<HookDefinition, size_t> hook_slots;
+             // Tracks which hook slots have already been processed. Used to regenerate vanilla functions as needed
+             // to add hooks to any functions that weren't already replaced by a mod.
+             std::vector<bool> processed_hook_slots;
++#ifndef RECOMP_STATIC_MODS
+             // Generated shim functions to use for implementing shim exports.
+             std::vector<std::unique_ptr<N64Recomp::ShimFunction>> shim_functions;
++#endif
+             config::ConfigSchema empty_schema;
+             std::vector<char> empty_bytes;
+             size_t num_events = 0;
+@@ -466,6 +492,7 @@
+             std::unique_ptr<ModCodeHandle> code_handle;
+             std::unique_ptr<N64Recomp::Context> recompiler_context;
+             std::vector<uint32_t> section_load_addresses;
++            uint64_t streamed_binary_hash = 0;   // static builds: recomp_static_mod_hash of the binary streamed into RDRAM
+             // Content types present in this mod.
+             std::vector<ModContentTypeId> content_types;
+             std::vector<char> thumbnail;
+@@ -510,7 +537,8 @@
+                     .dependencies = manifest.dependencies,
+                     .runtime_toggleable = is_runtime_toggleable(),
+                     .enabled_by_default = manifest.enabled_by_default,
+-                    .custom_gamemode = manifest.custom_gamemode
++                    .custom_gamemode = manifest.custom_gamemode,
++                    .mod_path = manifest.mod_root_path
+                 };
+             }
+         private:
+@@ -574,6 +602,32 @@
+             int32_t* section_addresses;
+         };
+ 
++#ifdef RECOMP_STATIC_MODS
++        // A mod baked into the executable at build time (static_mods.h): the
++        // same pointers a DynamicLibraryCodeHandle finds by name, from a table.
++        class StaticCodeHandle : public ModCodeHandle {
++        public:
++            StaticCodeHandle(const recomp_static_mod* mod, const N64Recomp::Context& context, const ModCodeHandleInputs& inputs);
++            bool good() final { return is_good; }
++            uint32_t get_api_version() final { return 1; }
++            void set_imported_function(size_t import_index, GenericFunction func) final;
++            // A base export taking an extra argument: returns the mod's shim for the import, now calling func(arg).
++            recomp_func_t* bind_ext_import(size_t import_index, recomp_func_ext_t* func, uintptr_t arg);
++            CodeModLoadError populate_reference_symbols(const N64Recomp::Context& context, std::string& error_param) final;
++            uint32_t get_base_event_index() final {
++                return *mod->base_event_index;
++            }
++            void set_local_section_address(size_t section_index, int32_t address) final {
++                mod->section_addresses[section_index] = address;
++            }
++            GenericFunction get_function_handle(size_t func_index) final {
++                return GenericFunction{ mod->functions[func_index] };
++            }
++        private:
++            const recomp_static_mod* mod;
++            bool is_good = false;
++        };
++#else
+         class LiveRecompilerCodeHandle : public ModCodeHandle {
+         public:
+             LiveRecompilerCodeHandle(const N64Recomp::Context& context, const ModCodeHandleInputs& inputs,
+@@ -603,6 +657,7 @@
+             bool is_good = false;
+             std::unique_ptr<int32_t[]> section_addresses;
+         };
++#endif
+ 
+         void setup_events(size_t num_events);
+         void register_event_callback(size_t event_index, size_t mod_index, GenericFunction callback);
+@@ -616,12 +671,49 @@
+         void reset_hooks();
+         void register_hook_exports();
+         void run_hook(uint8_t* rdram, recomp_context* ctx, size_t hook_slot_index);
++#ifdef RECOMP_STATIC_MODS
++        // Baked code mods stay loaded when switched off: their hooks and
++        // replacements skip while inactive (by opened mod index).
++        void set_code_mod_active(size_t mod_index, bool active);
++        bool code_mod_active(size_t mod_index);
++#endif
+ 
+         ModOpenError parse_manifest(ModManifest &ret, const std::vector<char> &manifest_data, std::string &error_param, recomp::config::Config *config = nullptr);
+         CodeModLoadError validate_api_version(uint32_t api_version, std::string& error_param);
+ 
+         void initialize_mods();
++        // A mod's ROM patch (patch.bps) is applied to the ROM in memory,
++        // unless the host takes it over: one that cannot hold the patched ROM
++        // (the 3DS; ROM hacks make 64 MB ROMs) applies it itself, e.g. to a
++        // file it then streams the ROM from. Returning false fails the load.
++        using RomPatchHandler = bool (*)(const std::string& mod_id, std::span<const uint8_t> patch);
++        void set_rom_patch_handler(RomPatchHandler handler);
++        // Or, for a game mode, the host supplies the patched ROM itself, made
++        // beforehand: the patch is never read (13-14 MB a game mode, more
++        // than an Old 3DS has room for beside RDRAM). It gets the mod's file,
++        // to check the ROM was made from its patch; returning false fails the
++        // load. Another mod's patch still goes to the patch handler (a
++        // translation's few changed bytes, which the host can apply as the
++        // game loads its files).
++        using RomFileHandler = bool (*)(const std::string& mod_id, const std::filesystem::path& mod_path);
++        void set_rom_file_handler(RomFileHandler handler);
++        // Whether initialize_mods creates the mods folder (yes by default). A
++        // host whose mods are all built in sets false: nothing is read there.
++        void set_create_mods_folder(bool create);
+         void register_embedded_mod(const std::string& mod_id, std::span<const uint8_t> mod_bytes);
++#ifdef RECOMP_STATIC_MODS
++        // Baked mods (static_mods.h), before recomp::start: their code, and the
++        // base functions instrumented for them.
++        void register_static_mod(const recomp_static_mod* mod);
++        void register_static_dispatch(const recomp_static_dispatch_entry* entries, size_t count, unsigned char* active);
++        // A built-in mod whose mod_binary.bin the host supplies instead of the
++        // mod's file (one baked without it: a big mod's data carried by a ROM
++        // made on a PC). Called with a null sink to ask whether it has the
++        // mod's binary (`exists`) and its size; then with a sink, to stream
++        // it in order. Returns false on a read error.
++        using ModBinarySource = bool (*)(const std::string& mod_id, ModFileHandle::Sink sink, void* opaque, bool& exists, uint64_t& size);
++        void set_mod_binary_source(ModBinarySource source);
++#endif
+         void register_deprecated_mod(const std::string& mod_id, DeprecationStatus deprecation_status, const Version &maximum_version);
+         void scan_mods();
+         void close_mods();
+@@ -647,6 +739,9 @@
+         config::ConfigValueVariant get_mod_config_value(const std::string &mod_id, const std::string &option_id);
+         std::string get_latest_game_mode_id();
+         void set_latest_game_mode_id(const std::string& game_mode_id);
++        // Mods left out of this session's load whatever is enabled, and not
++        // saved: for a host that knows some mods don't go with a game mode.
++        void set_session_excluded_mods(const std::unordered_set<std::string>& mod_ids);
+         std::string get_mod_id_from_filename(const std::filesystem::path& mod_filename);
+         std::filesystem::path get_mod_filename(const std::string& mod_id);
+         size_t get_mod_order_index(const std::string& mod_id);
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/include/librecomp/rsp_vu_impl.hpp b/librecomp/include/librecomp/rsp_vu_impl.hpp
+--- a/librecomp/include/librecomp/rsp_vu_impl.hpp	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/include/librecomp/rsp_vu_impl.hpp	2026-11-23 10:03:25.143534223 -0400
+@@ -944,7 +944,7 @@
+     if constexpr (Accuracy::RSP::SISD) {
+         cr128 vte = vt(e);
+         for (u32 n = 0; n < 8; n++) {
+-            accumulatorSet(n, accumulatorGet(n) + (u32(vs.u16(n) * vte.u16(n)) >> 16));
++            accumulatorSet(n, accumulatorGet(n) + (u32(vs.u16(n)) * vte.u16(n) >> 16));
+             vd.u16(n) = accumulatorSaturate(n, 0, 0x0000, 0xffff);
+         }
+     }
+@@ -1109,7 +1109,7 @@
+     if constexpr (Accuracy::RSP::SISD) {
+         cr128 vte = vt(e);
+         for (u32 n = 0; n < 8; n++) {
+-            accumulatorSet(n, u16(vs.u16(n) * vte.u16(n) >> 16));
++            accumulatorSet(n, u16(u32(vs.u16(n)) * vte.u16(n) >> 16));
+         }
+         vd = ACCL;
+     }
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/include/librecomp/static_mods.h b/librecomp/include/librecomp/static_mods.h
+--- a/librecomp/include/librecomp/static_mods.h	1969-12-31 20:00:00.000000000 -0400
++++ b/librecomp/include/librecomp/static_mods.h	2026-11-23 10:03:25.116468609 -0400
+@@ -0,0 +1,67 @@
++#ifndef __RECOMP_STATIC_MODS_H__
++#define __RECOMP_STATIC_MODS_H__
++
++// Mods recompiled at build time and linked into the executable (RECOMP_STATIC_MODS),
++// for targets that cannot generate or patch code at runtime. A build tool
++// (rt64-3ds tools/mod_bake) turns each mod's .nrm into C that defines one
++// recomp_static_mod, and instruments every base function a baked mod replaces
++// or hooks with a check of its dispatch slot at the function's entry.
++
++#include <stdint.h>
++#include "recomp.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// A base export that takes an extra argument (recomp_func_ext_t, e.g. the
++// calling mod's index for recomp_get_config_*): the runtime sets the target,
++// and the mod calls it through a generated shim.
++typedef struct {
++    recomp_func_ext_t* func;
++    uintptr_t arg;
++} recomp_static_mod_ext_import;
++
++typedef struct {
++    const char* mod_id;                     // the manifest's id
++    uint64_t binary_hash;                   // recomp_static_mod_hash of the mod_binary.bin it was built from
++    uint32_t num_functions;
++    recomp_func_t* const* functions;        // by function index in the mod's symbol file
++    uint32_t num_imports;
++    recomp_func_t** imported_funcs;         // filled by the runtime
++    recomp_func_t* const* ext_import_shims; // per import: calls ext_imports[i]
++    recomp_static_mod_ext_import* ext_imports;
++    uint32_t num_reference_symbols;
++    recomp_func_t** reference_symbol_funcs; // filled by the runtime, one per R_MIPS_26 reference reloc
++    uint32_t* base_event_index;             // filled by the runtime
++    uint32_t num_sections;
++    int32_t* section_addresses;             // filled by the runtime: where the mod's sections were placed
++} recomp_static_mod;
++
++// A base function that baked mods replace or hook, by the ROM address of its
++// section and its vram.
++typedef struct {
++    uint32_t section_rom;
++    uint32_t function_vram;
++} recomp_static_dispatch_entry;
++
++// Called from the entry of an instrumented function while its slot is active:
++// runs the slot's hooks and replacement, or the original (re-entered once
++// with the slot bypassed). Returns non-zero when it handled the call.
++int recomp_static_dispatch(uint8_t* rdram, recomp_context* ctx, uint32_t slot);
++
++// FNV-1a, 64 bits: identifies the mod binary a baked mod was built from.
++static inline uint64_t recomp_static_mod_hash(const uint8_t* data, size_t size) {
++    uint64_t h = 0xCBF29CE484222325ull;
++    for (size_t i = 0; i < size; i++) {
++        h ^= data[i];
++        h *= 0x100000001B3ull;
++    }
++    return h;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/src/ai.cpp b/librecomp/src/ai.cpp
+--- a/librecomp/src/ai.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/src/ai.cpp	2026-11-30 16:29:57.124476190 -0400
+@@ -3,10 +3,15 @@
+ #include <string>
+ #include <ultramodern/ultra64.h>
+ #include <ultramodern/ultramodern.hpp>
++// mm_prof_tag: nome da chamada de libultra no game-profile do rt64-3ds (Mischief Makers 3DS, scripts/patch_prof_host.py)
++extern const char* volatile recomp3ds_trace_func;
++namespace { struct MmProfTag { const char* prev; explicit MmProfTag(const char* n) : prev(recomp3ds_trace_func) { recomp3ds_trace_func = n; }
++    ~MmProfTag() { recomp3ds_trace_func = prev; } }; }
+ 
+ #define VI_NTSC_CLOCK 48681812
+ 
+ extern "C" void osAiSetFrequency_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osAiSetFrequency"};
+     uint32_t freq = ctx->r4;
+     // This makes actual audio frequency more accurate to console, but may not be desirable
+     //uint32_t dacRate = (uint32_t)(((float)VI_NTSC_CLOCK / freq) + 0.5f);
+@@ -16,14 +21,17 @@
+ }
+ 
+ extern "C" void osAiSetNextBuffer_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osAiSetNextBuffer"};
+     ultramodern::queue_audio_buffer(rdram, ctx->r4, ctx->r5);
+     ctx->r2 = 0;
+ }
+ 
+ extern "C" void osAiGetLength_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osAiGetLength"};
+     ctx->r2 = ultramodern::get_remaining_audio_bytes();
+ }
+ 
+ extern "C" void osAiGetStatus_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osAiGetStatus"};
+     ctx->r2 = 0x00000000; // Pretend the audio DMAs finish instantly
+ }
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/src/cont.cpp b/librecomp/src/cont.cpp
+--- a/librecomp/src/cont.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/src/cont.cpp	2026-11-30 16:29:57.123798689 -0400
+@@ -1,6 +1,10 @@
+ #include "ultramodern/ultramodern.hpp"
+ 
+ #include "helpers.hpp"
++// mm_prof_tag: nome da chamada de libultra no game-profile do rt64-3ds (Mischief Makers 3DS, scripts/patch_prof_host.py)
++extern const char* volatile recomp3ds_trace_func;
++namespace { struct MmProfTag { const char* prev; explicit MmProfTag(const char* n) : prev(recomp3ds_trace_func) { recomp3ds_trace_func = n; }
++    ~MmProfTag() { recomp3ds_trace_func = prev; } }; }
+ 
+ #define MAXCONTROLLERS 4
+ 
+@@ -13,6 +17,7 @@
+ }
+ 
+ extern "C" void osContInit_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osContInit"};
+     PTR(OSMesgQueue) mq = _arg<0, PTR(OSMesgQueue)>(rdram, ctx);
+     PTR(u8) bitpattern = _arg<1, PTR(u8)>(rdram, ctx);
+     PTR(OSContStatus) data = _arg<2, PTR(OSContStatus)>(rdram, ctx);
+@@ -26,6 +31,7 @@
+ }
+ 
+ extern "C" void osContReset_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osContReset"};
+     PTR(OSMesgQueue) mq = _arg<0, PTR(OSMesgQueue)>(rdram, ctx);
+     PTR(OSContStatus) data = _arg<1, PTR(OSContStatus)>(rdram, ctx);
+ 
+@@ -35,6 +41,7 @@
+ }
+ 
+ extern "C" void osContStartReadData_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osContStartReadData"};
+     PTR(OSMesgQueue) mq = _arg<0, PTR(OSMesgQueue)>(rdram, ctx);
+ 
+     s32 ret = osContStartReadData(PASS_RDRAM mq);
+@@ -43,6 +50,7 @@
+ }
+ 
+ extern "C" void osContGetReadData_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osContGetReadData"};
+     PTR(OSContPad) data = _arg<0, PTR(OSContPad)>(rdram, ctx);
+ 
+     OSContPad dummy_data[MAXCONTROLLERS];
+@@ -60,6 +68,7 @@
+ }
+ 
+ extern "C" void osContStartQuery_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osContStartQuery"};
+     PTR(OSMesgQueue) mq = _arg<0, PTR(OSMesgQueue)>(rdram, ctx);
+ 
+     s32 ret = osContStartQuery(PASS_RDRAM mq);
+@@ -68,12 +77,14 @@
+ }
+ 
+ extern "C" void osContGetQuery_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osContGetQuery"};
+     PTR(OSContStatus) data = _arg<0, PTR(OSContStatus)>(rdram, ctx);
+ 
+     osContGetQuery(PASS_RDRAM data);
+ }
+ 
+ extern "C" void osContSetCh_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osContSetCh"};
+     u8 ch = _arg<0, u8>(rdram, ctx);
+ 
+     s32 ret = osContSetCh(PASS_RDRAM ch);
+@@ -82,6 +93,7 @@
+ }
+ 
+ extern "C" void __osMotorAccess_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:__osMotorAccess"};
+     PTR(OSPfs) pfs = _arg<0, PTR(OSPfs)>(rdram, ctx);
+     s32 flag = _arg<1, s32>(rdram, ctx);
+ 
+@@ -91,6 +103,7 @@
+ }
+ 
+ extern "C" void osMotorInit_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osMotorInit"};
+     PTR(OSMesgQueue) mq = _arg<0, PTR(OSMesgQueue)>(rdram, ctx);
+     PTR(OSPfs) pfs = _arg<1, PTR(OSPfs)>(rdram, ctx);
+     int channel = _arg<2, s32>(rdram, ctx);
+@@ -101,6 +114,7 @@
+ }
+ 
+ extern "C" void osMotorStart_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osMotorStart"};
+     PTR(OSPfs) pfs = _arg<0, PTR(OSPfs)>(rdram, ctx);
+ 
+     s32 ret = osMotorStart(PASS_RDRAM pfs);
+@@ -109,6 +123,7 @@
+ }
+ 
+ extern "C" void osMotorStop_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osMotorStop"};
+     PTR(OSPfs) pfs = _arg<0, PTR(OSPfs)>(rdram, ctx);
+ 
+     s32 ret = osMotorStop(PASS_RDRAM pfs);
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/src/eep.cpp b/librecomp/src/eep.cpp
+--- a/librecomp/src/eep.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/src/eep.cpp	2026-11-30 16:29:57.126908593 -0400
+@@ -2,6 +2,10 @@
+ #include "librecomp/game.hpp"
+ 
+ #include "ultramodern/ultra64.h"
++// mm_prof_tag: nome da chamada de libultra no game-profile do rt64-3ds (Mischief Makers 3DS, scripts/patch_prof_host.py)
++extern const char* volatile recomp3ds_trace_func;
++namespace { struct MmProfTag { const char* prev; explicit MmProfTag(const char* n) : prev(recomp3ds_trace_func) { recomp3ds_trace_func = n; }
++    ~MmProfTag() { recomp3ds_trace_func = prev; } }; }
+ 
+ void save_write(RDRAM_ARG PTR(void) rdram_address, uint32_t offset, uint32_t count);
+ void save_read(RDRAM_ARG PTR(void) rdram_address, uint32_t offset, uint32_t count);
+@@ -9,6 +13,7 @@
+ constexpr int eeprom_block_size = 8;
+ 
+ extern "C" void osEepromProbe_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osEepromProbe"};
+     switch (recomp::get_save_type()) {
+         case recomp::SaveType::AllowAll:
+         case recomp::SaveType::Eep16k:
+@@ -24,6 +29,7 @@
+ }
+ 
+ extern "C" void osEepromWrite_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osEepromWrite"};
+     if (!recomp::eeprom_allowed()) {
+         ultramodern::error_handling::message_box("Attempted to use EEPROM saving with other save type");
+         ULTRAMODERN_QUICK_EXIT();
+@@ -39,6 +45,7 @@
+ }
+ 
+ extern "C" void osEepromLongWrite_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osEepromLongWrite"};
+     if (!recomp::eeprom_allowed()) {
+         ultramodern::error_handling::message_box("Attempted to use EEPROM saving with other save type");
+         ULTRAMODERN_QUICK_EXIT();
+@@ -48,7 +55,13 @@
+     gpr buffer = ctx->r6;
+     int32_t nbytes = ctx->r7;
+ 
+-    assert((nbytes % eeprom_block_size) == 0);
++    // Real libultra's osEepromLong{Read,Write} loop whole 8-byte blocks with
++    // `while (length > 0)`, so a length that is not a block multiple rounds UP
++    // and the tail block spills into the bytes adjacent to the caller's buffer
++    // (games rely on this looseness — Mischief Makers passes such lengths on
++    // its first save). Match hardware instead of asserting; the extra tail
++    // bytes come from (or go to) adjacent RDRAM, which is always mapped.
++    nbytes = (nbytes + eeprom_block_size - 1) & ~(eeprom_block_size - 1);
+ 
+     save_write(rdram, buffer, eep_address * eeprom_block_size, nbytes);
+ 
+@@ -56,6 +69,7 @@
+ }
+ 
+ extern "C" void osEepromRead_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osEepromRead"};
+     if (!recomp::eeprom_allowed()) {
+         ultramodern::error_handling::message_box("Attempted to use EEPROM saving with other save type");
+         ULTRAMODERN_QUICK_EXIT();
+@@ -71,6 +85,7 @@
+ }
+ 
+ extern "C" void osEepromLongRead_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osEepromLongRead"};
+     if (!recomp::eeprom_allowed()) {
+         ultramodern::error_handling::message_box("Attempted to use EEPROM saving with other save type");
+         ULTRAMODERN_QUICK_EXIT();
+@@ -80,7 +95,13 @@
+     gpr buffer = ctx->r6;
+     int32_t nbytes = ctx->r7;
+ 
+-    assert((nbytes % eeprom_block_size) == 0);
++    // Real libultra's osEepromLong{Read,Write} loop whole 8-byte blocks with
++    // `while (length > 0)`, so a length that is not a block multiple rounds UP
++    // and the tail block spills into the bytes adjacent to the caller's buffer
++    // (games rely on this looseness — Mischief Makers passes such lengths on
++    // its first save). Match hardware instead of asserting; the extra tail
++    // bytes come from (or go to) adjacent RDRAM, which is always mapped.
++    nbytes = (nbytes + eeprom_block_size - 1) & ~(eeprom_block_size - 1);
+ 
+     save_read(rdram, buffer, eep_address * eeprom_block_size, nbytes);
+ 
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/src/files.cpp b/librecomp/src/files.cpp
+--- a/librecomp/src/files.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/src/files.cpp	2026-11-23 10:03:25.102365649 -0400
+@@ -36,6 +36,20 @@
+     temp_path += temp_suffix;
+ 
+     std::error_code ec;
++#ifdef __3DS__
++    // libstdc++'s copy_file does not work on newlib/libctru (it leaves empty
++    // files), so rotate the files with rename instead, which the SD card
++    // driver supports. Same end state: file = new data, .bak = previous.
++    if (std::filesystem::exists(filepath, ec)) {
++        std::filesystem::remove(backup_path, ec);
++        std::filesystem::rename(filepath, backup_path, ec);
++        if (ec) {
++            return false;
++        }
++    }
++    std::filesystem::rename(temp_path, filepath, ec);
++    return !ec;
++#endif
+     if (std::filesystem::exists(filepath, ec)) {
+         std::filesystem::copy_file(filepath, backup_path, std::filesystem::copy_options::overwrite_existing, ec);
+         if (ec) {
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/src/heap.cpp b/librecomp/src/heap.cpp
+--- a/librecomp/src/heap.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/src/heap.cpp	2026-11-23 10:03:25.172719046 -0400
+@@ -1,8 +1,11 @@
++#include <cassert>
++#include <cstdio>
+ #include "o1heap/o1heap.h"
+ 
+ #include "librecomp/addresses.hpp"
+ #include "librecomp/overlays.hpp"
+ #include "librecomp/helpers.hpp"
++#include "ultramodern/error_handling.hpp"
+ 
+ static uint32_t heap_offset;
+ 
+@@ -11,8 +14,9 @@
+ }
+ 
+ extern "C" void recomp_alloc(uint8_t* rdram, recomp_context* ctx) {
+-    uint32_t offset = reinterpret_cast<uint8_t*>(recomp::alloc(rdram, ctx->r4)) - rdram;
+-    ctx->r2 = offset + 0xFFFFFFFF80000000ULL;
++    uint8_t* mem = reinterpret_cast<uint8_t*>(recomp::alloc(rdram, ctx->r4));
++    // NULL for NULL, which the caller can check (not an address below RDRAM).
++    ctx->r2 = mem == nullptr ? 0 : (uint32_t)(mem - rdram) + 0xFFFFFFFF80000000ULL;
+ }
+ 
+ extern "C" void recomp_free(uint8_t* rdram, recomp_context* ctx) {
+@@ -24,6 +28,12 @@
+     recomp::free(rdram, TO_PTR(void, to_free));
+ }
+ 
++// Where the heap starts in RDRAM once initialized (above the mods loaded at
++// start): what a game's own allocator may treat as the mods' data end.
++uint32_t recomp::heap_rdram_address() {
++    return 0x80000000u + heap_offset;
++}
++
+ void recomp::register_heap_exports() {
+     recomp::overlays::register_base_export("recomp_alloc", recomp_alloc);
+     recomp::overlays::register_base_export("recomp_free", recomp_free);
+@@ -35,15 +45,29 @@
+ 
+     // Calculate the offset of the heap from the start of rdram and the size of the heap.
+     heap_offset = address - 0x80000000U;
++    assert(heap_offset < recomp::mem_size && "recomp heap starts outside RDRAM");
+     size_t heap_size = recomp::mem_size - heap_offset;
+ 
+     printf("Initializing recomp heap at offset 0x%08X with size 0x%08X\n", heap_offset, static_cast<uint32_t>(heap_size));
+ 
+-    o1heapInit(&rdram[heap_offset], heap_size);
++    // o1heap refuses an arena that isn't aligned to O1HEAP_ALIGNMENT; every
++    // allocation would then return NULL.
++    if (o1heapInit(&rdram[heap_offset], heap_size) == nullptr) {
++        ultramodern::error_handling::message_box("Failed to initialize the recomp heap (misaligned RDRAM?).");
++        ULTRAMODERN_QUICK_EXIT();
++    }
+ }
+ 
+ void* recomp::alloc(uint8_t* rdram, size_t size) {
+-    return o1heapAllocate(get_heap(rdram), size);
++    void* ret = o1heapAllocate(get_heap(rdram), size);
++    if (ret == nullptr && size != 0) {
++        // Worth a line in the log: a caller that uses the block unchecked
++        // writes through a null pointer next.
++        const O1HeapDiagnostics d = o1heapGetDiagnostics(get_heap(rdram));
++        fprintf(stderr, "recomp heap: %u bytes not available, %u of %u in use (peak %u)\n", (unsigned)size,
++                (unsigned)d.allocated, (unsigned)d.capacity, (unsigned)d.peak_allocated);
++    }
++    return ret;
+ }
+ 
+ void recomp::free(uint8_t* rdram, void* mem) {
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/src/math_routines.cpp b/librecomp/src/math_routines.cpp
+--- a/librecomp/src/math_routines.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/src/math_routines.cpp	2026-11-23 10:03:25.146281735 -0400
+@@ -5,8 +5,8 @@
+ // This has already been partially completed.
+ 
+ extern "C" void __udivdi3_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    uint64_t a = (ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
+-    uint64_t b = (ctx->r6 << 32) | ((ctx->r7 << 0) & 0xFFFFFFFFu);
++    uint64_t a = ((uint64_t)(uint32_t)ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
++    uint64_t b = ((uint64_t)(uint32_t)ctx->r6 << 32) | ((ctx->r7 << 0) & 0xFFFFFFFFu);
+     uint64_t ret = a / b;
+ 
+     ctx->r2 = (int32_t)(ret >> 32);
+@@ -14,8 +14,8 @@
+ }
+ 
+ extern "C" void __divdi3_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    int64_t a = (ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
+-    int64_t b = (ctx->r6 << 32) | ((ctx->r7 << 0) & 0xFFFFFFFFu);
++    int64_t a = ((uint64_t)(uint32_t)ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
++    int64_t b = ((uint64_t)(uint32_t)ctx->r6 << 32) | ((ctx->r7 << 0) & 0xFFFFFFFFu);
+     int64_t ret = a / b;
+ 
+     ctx->r2 = (int32_t)(ret >> 32);
+@@ -23,8 +23,8 @@
+ }
+ 
+ extern "C" void __umoddi3_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    uint64_t a = (ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
+-    uint64_t b = (ctx->r6 << 32) | ((ctx->r7 << 0) & 0xFFFFFFFFu);
++    uint64_t a = ((uint64_t)(uint32_t)ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
++    uint64_t b = ((uint64_t)(uint32_t)ctx->r6 << 32) | ((ctx->r7 << 0) & 0xFFFFFFFFu);
+     uint64_t ret = a % b;
+ 
+     ctx->r2 = (int32_t)(ret >> 32);
+@@ -32,8 +32,8 @@
+ }
+ 
+ extern "C" void __ull_div_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    uint64_t a = (ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
+-    uint64_t b = (ctx->r6 << 32) | ((ctx->r7 << 0) & 0xFFFFFFFFu);
++    uint64_t a = ((uint64_t)(uint32_t)ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
++    uint64_t b = ((uint64_t)(uint32_t)ctx->r6 << 32) | ((ctx->r7 << 0) & 0xFFFFFFFFu);
+     uint64_t ret = a / b;
+ 
+     ctx->r2 = (int32_t)(ret >> 32);
+@@ -41,8 +41,8 @@
+ }
+ 
+ extern "C" void __ll_div_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    int64_t a = (ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
+-    int64_t b = (ctx->r6 << 32) | ((ctx->r7 << 0) & 0xFFFFFFFFu);
++    int64_t a = ((uint64_t)(uint32_t)ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
++    int64_t b = ((uint64_t)(uint32_t)ctx->r6 << 32) | ((ctx->r7 << 0) & 0xFFFFFFFFu);
+     int64_t ret = a / b;
+ 
+     ctx->r2 = (int32_t)(ret >> 32);
+@@ -50,8 +50,8 @@
+ }
+ 
+ extern "C" void __ll_mul_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    uint64_t a = (ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
+-    uint64_t b = (ctx->r6 << 32) | ((ctx->r7 << 0) & 0xFFFFFFFFu);
++    uint64_t a = ((uint64_t)(uint32_t)ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
++    uint64_t b = ((uint64_t)(uint32_t)ctx->r6 << 32) | ((ctx->r7 << 0) & 0xFFFFFFFFu);
+     uint64_t ret = a * b;
+ 
+     ctx->r2 = (int32_t)(ret >> 32);
+@@ -59,8 +59,8 @@
+ }
+ 
+ extern "C" void __ull_rem_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    uint64_t a = (ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
+-    uint64_t b = (ctx->r6 << 32) | ((ctx->r7 << 0) & 0xFFFFFFFFu);
++    uint64_t a = ((uint64_t)(uint32_t)ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
++    uint64_t b = ((uint64_t)(uint32_t)ctx->r6 << 32) | ((ctx->r7 << 0) & 0xFFFFFFFFu);
+     uint64_t ret = a % b;
+ 
+     ctx->r2 = (int32_t)(ret >> 32);
+@@ -68,22 +68,22 @@
+ }
+ 
+ extern "C" void __ull_to_d_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    uint64_t a = (ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
++    uint64_t a = ((uint64_t)(uint32_t)ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
+     double ret = (double)a;
+ 
+     ctx->f0.d = ret;
+ }
+ 
+ extern "C" void __ull_to_f_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    uint64_t a = (ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
++    uint64_t a = ((uint64_t)(uint32_t)ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
+     float ret = (float)a;
+ 
+     ctx->f0.fl = ret;
+ }
+ 
+ extern "C" void __ull_rshift_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    uint64_t a = (ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
+-    uint64_t b = (ctx->r6 << 32) | ((ctx->r7 << 0) & 0xFFFFFFFFu);
++    uint64_t a = ((uint64_t)(uint32_t)ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
++    uint64_t b = ((uint64_t)(uint32_t)ctx->r6 << 32) | ((ctx->r7 << 0) & 0xFFFFFFFFu);
+     uint64_t ret = a >> b;
+ 
+     ctx->r2 = (int32_t)(ret >> 32);
+@@ -91,7 +91,7 @@
+ }
+ 
+ extern "C" void __ll_to_f_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    int64_t a = (ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
++    int64_t a = ((uint64_t)(uint32_t)ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
+     float ret = (float)a;
+ 
+     ctx->f0.fl = ret;
+@@ -105,8 +105,8 @@
+ }
+ 
+ extern "C" void __ll_lshift_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    uint64_t a = (ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
+-    uint64_t b = (ctx->r6 << 32) | ((ctx->r7 << 0) & 0xFFFFFFFFu);
++    uint64_t a = ((uint64_t)(uint32_t)ctx->r4 << 32) | ((ctx->r5 << 0) & 0xFFFFFFFFu);
++    uint64_t b = ((uint64_t)(uint32_t)ctx->r6 << 32) | ((ctx->r7 << 0) & 0xFFFFFFFFu);
+     uint64_t ret = a << b;
+ 
+     ctx->r2 = (int32_t)(ret >> 32);
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/src/mod_hooks.cpp b/librecomp/src/mod_hooks.cpp
+--- a/librecomp/src/mod_hooks.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/src/mod_hooks.cpp	2026-11-23 10:03:25.137499998 -0400
+@@ -1,3 +1,4 @@
++#include <atomic>
+ #include <vector>
+ #include "librecomp/mods.hpp"
+ #include "librecomp/overlays.hpp"
+@@ -25,6 +26,24 @@
+ // so this acts as a stack of contexts to handle that recursion.
+ thread_local std::vector<recomp_context> hook_contexts = { recomp_context{} };
+ 
++#ifdef RECOMP_STATIC_MODS
++namespace {
++    // Written by whichever thread switches a mod, read by the game's.
++    constexpr size_t max_code_mods = 1024;
++    std::atomic<bool> code_mod_off[max_code_mods];
++}
++
++void recomp::mods::set_code_mod_active(size_t mod_index, bool active) {
++    if (mod_index < max_code_mods) {
++        code_mod_off[mod_index].store(!active, std::memory_order_relaxed);
++    }
++}
++
++bool recomp::mods::code_mod_active(size_t mod_index) {
++    return mod_index >= max_code_mods || !code_mod_off[mod_index].load(std::memory_order_relaxed);
++}
++#endif
++
+ void recomp::mods::run_hook(uint8_t* rdram, recomp_context* ctx, size_t hook_slot_index) {
+     // Sanity check the hook slot index.
+     if (hook_slot_index >= hook_table.size()) {
+@@ -40,6 +59,11 @@
+     // Call every hook attached to the hook slot.
+     const std::vector<HookEntry>& hooks = hook_table[hook_slot_index].hooks;
+     for (HookEntry hook : hooks) {
++#ifdef RECOMP_STATIC_MODS
++        if (!recomp::mods::code_mod_active(hook.mod_index)) {
++            continue;
++        }
++#endif
+         // Run the hook.
+         std::visit(overloaded {
+             [rdram, ctx](recomp_func_t* native_func) {
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/src/mod_manifest.cpp b/librecomp/src/mod_manifest.cpp
+--- a/librecomp/src/mod_manifest.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/src/mod_manifest.cpp	2026-11-23 10:03:25.172719046 -0400
+@@ -103,6 +103,48 @@
+     error = ModOpenError::Good;
+ }
+ 
++bool recomp::mods::ModFileHandle::read_file_to(const std::string& filepath, Sink sink, void* opaque, bool& exists, uint64_t& size) const {
++    std::vector<char> data = read_file(filepath, exists);
++    size = data.size();
++    if (!exists) return false;
++    sink(opaque, 0, data.data(), data.size());
++    return true;
++}
++
++namespace {
++    struct ZipSinkState {
++        recomp::mods::ModFileHandle::Sink sink;
++        void* opaque;
++        bool stopped;
++    };
++    // miniz's write callback: fewer bytes than offered stop the extraction,
++    // which miniz then reports as a failure; `stopped` tells the two apart.
++    size_t zip_sink(void* opaque, mz_uint64 file_ofs, const void* buf, size_t n) {
++        ZipSinkState* st = static_cast<ZipSinkState*>(opaque);
++        if (st->stopped) return 0;
++        if (!st->sink(st->opaque, file_ofs, buf, n)) { st->stopped = true; return 0; }
++        return n;
++    }
++}
++
++bool recomp::mods::ZipModFileHandle::read_file_to(const std::string& filepath, Sink sink, void* opaque, bool& exists, uint64_t& size) const {
++    mz_uint32 file_index;
++    if (!mz_zip_reader_locate_file_v2(archive.get(), filepath.c_str(), nullptr, MZ_ZIP_FLAG_CASE_SENSITIVE, &file_index)) {
++        exists = false;
++        return false;
++    }
++    mz_zip_archive_file_stat stat;
++    if (!mz_zip_reader_file_stat(archive.get(), file_index, &stat)) {
++        exists = false;
++        return false;
++    }
++    exists = true;
++    size = stat.m_uncomp_size;
++    ZipSinkState st{ sink, opaque, false };
++    const bool ok = mz_zip_reader_extract_to_callback(archive.get(), file_index, zip_sink, &st, 0) != 0;
++    return ok || st.stopped;
++}
++
+ std::vector<char> recomp::mods::LooseModFileHandle::read_file(const std::string& filepath, bool& exists) const {
+     std::vector<char> ret{};
+     std::filesystem::path full_path = root_path / filepath;
+@@ -1129,5 +1171,11 @@
+             return "Mod DLL does not specify an API version";
+         case CodeModLoadError::UnsupportedApiVersion:
+             return "Mod DLL has an unsupported API version";
++        case CodeModLoadError::NotBuiltIn:
++            return "Mod code is not built into this executable";
++        case CodeModLoadError::BuiltInVersionMismatch:
++            return "Mod file is a different version than the one built into this executable";
++        case CodeModLoadError::NotInstrumented:
++            return "Function the mod replaces or hooks was not prepared for mods in this build";
+     }
+ }
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/src/mods.cpp b/librecomp/src/mods.cpp
+--- a/librecomp/src/mods.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/src/mods.cpp	2026-11-23 10:03:25.202964774 -0400
+@@ -9,7 +9,9 @@
+ #include "librecomp/game.hpp"
+ #include "librecomp/patcher.hpp"
+ #include "recompiler/context.h"
++#ifndef RECOMP_STATIC_MODS
+ #include "recompiler/live_recompiler.h"
++#endif
+ 
+ static bool read_json(std::ifstream input_file, nlohmann::json &json_out) {
+     if (!input_file.good()) {
+@@ -74,7 +76,7 @@
+ // MSVC/GCC/Clang ARM64
+ #elif defined(__ARM_ARCH_ISA_A64)
+ #   define IS_ARM64
+-#else
++#elif !defined(RECOMP_STATIC_MODS)
+ #   error "Unsupported architecture!"
+ #endif
+ 
+@@ -165,6 +167,18 @@
+         &dummy_old_flags);
+     (void)result;
+ }
++#elif defined(__3DS__)
++// No dynamic libraries: mod code is baked into the executable (RECOMP_STATIC_MODS).
++class recomp::mods::DynamicLibrary {
++public:
++    static constexpr std::string_view PlatformExtension = ".so";
++    DynamicLibrary() = default;
++    DynamicLibrary(const std::filesystem::path&) {}
++    bool good() const { return false; }
++    template <typename T>
++    bool get_dll_symbol(T& out, const char*) const { out = nullptr; return false; }
++    uint32_t get_api_version() { return (uint32_t)-1; }
++};
+ #else
+ #  include <unistd.h>
+ #  include <dlfcn.h>
+@@ -249,6 +263,26 @@
+ }
+ #endif
+ 
++static recomp::mods::RomPatchHandler rom_patch_handler = nullptr;
++
++void recomp::mods::set_rom_patch_handler(RomPatchHandler handler) {
++    rom_patch_handler = handler;
++}
++
++static recomp::mods::RomFileHandler rom_file_handler = nullptr;
++
++void recomp::mods::set_rom_file_handler(RomFileHandler handler) {
++    rom_file_handler = handler;
++}
++
++#ifdef RECOMP_STATIC_MODS
++static recomp::mods::ModBinarySource mod_binary_source = nullptr;
++
++void recomp::mods::set_mod_binary_source(ModBinarySource source) {
++    mod_binary_source = source;
++}
++#endif
++
+ namespace modpaths {
+     constexpr std::string_view default_mod_extension = "nrm";
+     constexpr std::string_view binary_path = "mod_binary.bin";
+@@ -476,6 +510,7 @@
+     return CodeModLoadError::Good;
+ }
+ 
++#ifndef RECOMP_STATIC_MODS
+ recomp::mods::LiveRecompilerCodeHandle::LiveRecompilerCodeHandle(
+     const N64Recomp::Context& context, const ModCodeHandleInputs& inputs,
+     std::unordered_map<size_t, size_t>&& entry_func_hooks, std::unordered_map<size_t, size_t>&& return_func_hooks, std::vector<size_t>&& original_section_indices, bool regenerated)
+@@ -598,6 +633,133 @@
+     memcpy(target_func, data.replaced_bytes.data(), data.replaced_bytes.size());
+     protect(target_func, old_flags);
+ }
++#else // RECOMP_STATIC_MODS
++
++// ---- Baked mods (static_mods.h): code built into the executable, and the base
++// functions instrumented for them. Replacements and hooks take effect through
++// the dispatch slot checked at the instrumented function's entry.
++
++namespace {
++    std::unordered_map<std::string, const recomp_static_mod*> static_mods_by_id;
++
++    struct StaticDispatchSlot {
++        recomp_func_t* original = nullptr;
++        recomp_func_t* replacement = nullptr;
++        size_t replacement_mod = (size_t)-1;   // the replacing mod's index, for its on/off state
++        size_t entry_hook = (size_t)-1;
++        size_t return_hook = (size_t)-1;
++        bool bypass = false;
++    };
++    const recomp_static_dispatch_entry* static_dispatch_entries = nullptr;
++    unsigned char* static_dispatch_active = nullptr;
++    std::vector<StaticDispatchSlot> static_dispatch_slots;
++
++    // The slot of an instrumented base function, now active, or null if the
++    // build did not instrument that function.
++    StaticDispatchSlot* claim_static_dispatch_slot(uint32_t section_rom, uint32_t vram) {
++        for (size_t i = 0; i < static_dispatch_slots.size(); i++) {
++            if (static_dispatch_entries[i].section_rom != section_rom || static_dispatch_entries[i].function_vram != vram) {
++                continue;
++            }
++            StaticDispatchSlot& slot = static_dispatch_slots[i];
++            if (slot.original == nullptr) {
++                slot.original = recomp::overlays::get_func_by_section_rom_function_vram(section_rom, vram);
++                if (slot.original == nullptr) {
++                    return nullptr;
++                }
++            }
++            static_dispatch_active[i] = 1;
++            return &slot;
++        }
++        return nullptr;
++    }
++
++    void reset_static_dispatch() {
++        for (size_t i = 0; i < static_dispatch_slots.size(); i++) {
++            static_dispatch_active[i] = 0;
++        }
++        static_dispatch_slots.assign(static_dispatch_slots.size(), StaticDispatchSlot{});
++    }
++}
++
++void recomp::mods::register_static_mod(const recomp_static_mod* mod) {
++    static_mods_by_id[mod->mod_id] = mod;
++}
++
++void recomp::mods::register_static_dispatch(const recomp_static_dispatch_entry* entries, size_t count, unsigned char* active) {
++    static_dispatch_entries = entries;
++    static_dispatch_active = active;
++    static_dispatch_slots.assign(count, StaticDispatchSlot{});
++}
++
++extern "C" int recomp_static_dispatch(uint8_t* rdram, recomp_context* ctx, uint32_t slot_index) {
++    StaticDispatchSlot& slot = static_dispatch_slots[slot_index];
++    // The original re-entered from below: let its body run.
++    if (slot.bypass) {
++        slot.bypass = false;
++        return 0;
++    }
++    if (slot.entry_hook != (size_t)-1) {
++        recomp::mods::run_hook(rdram, ctx, slot.entry_hook);
++    }
++    if (slot.replacement != nullptr && recomp::mods::code_mod_active(slot.replacement_mod)) {
++        slot.replacement(rdram, ctx);
++    }
++    else {
++        slot.bypass = true;
++        slot.original(rdram, ctx);
++        slot.bypass = false;
++    }
++    if (slot.return_hook != (size_t)-1) {
++        recomp::mods::run_hook(rdram, ctx, slot.return_hook);
++    }
++    return 1;
++}
++
++recomp::mods::StaticCodeHandle::StaticCodeHandle(const recomp_static_mod* mod, const N64Recomp::Context& context, const ModCodeHandleInputs& inputs) : mod(mod) {
++    // The layout must match the mod file's (a different build of the mod would not).
++    is_good = mod->num_functions == context.functions.size() && mod->num_imports == context.import_symbols.size() &&
++              mod->num_sections == context.sections.size();
++    if (is_good) {
++        *mod->base_event_index = inputs.base_event_index;
++    }
++}
++
++void recomp::mods::StaticCodeHandle::set_imported_function(size_t import_index, GenericFunction func) {
++    std::visit(overloaded {
++        [this, import_index](recomp_func_t* native_func) {
++            mod->imported_funcs[import_index] = native_func;
++        }
++    }, func);
++}
++
++recomp_func_t* recomp::mods::StaticCodeHandle::bind_ext_import(size_t import_index, recomp_func_ext_t* func, uintptr_t arg) {
++    mod->ext_imports[import_index] = recomp_static_mod_ext_import{ func, arg };
++    return mod->ext_import_shims[import_index];
++}
++
++recomp::mods::CodeModLoadError recomp::mods::StaticCodeHandle::populate_reference_symbols(const N64Recomp::Context& context, std::string& error_param) {
++    size_t reference_symbol_index = 0;
++    for (const auto& section : context.sections) {
++        for (const auto& reloc : section.relocs) {
++            if (reloc.type == N64Recomp::RelocType::R_MIPS_26 && reloc.reference_symbol && context.is_regular_reference_section(reloc.target_section)) {
++                recomp_func_t* cur_func = recomp::overlays::get_func_by_section_index_function_offset(reloc.target_section, reloc.target_section_offset);
++                if (cur_func == nullptr || reference_symbol_index >= mod->num_reference_symbols) {
++                    std::stringstream error_param_stream{};
++                    error_param_stream << std::hex <<
++                        "section: " << reloc.target_section <<
++                        " func offset: 0x" << reloc.target_section_offset;
++                    error_param = error_param_stream.str();
++                    return CodeModLoadError::InvalidReferenceSymbol;
++                }
++                mod->reference_symbol_funcs[reference_symbol_index] = cur_func;
++                reference_symbol_index++;
++            }
++        }
++    }
++    return CodeModLoadError::Good;
++}
++#endif // RECOMP_STATIC_MODS
+ 
+ void recomp::mods::ModContext::add_opened_mod(ModManifest&& manifest, config::Config&& config, std::vector<size_t>&& game_indices, std::vector<ModContentTypeId>&& detected_content_types, std::vector<char>&& thumbnail) {
+     std::unique_lock lock(opened_mods_mutex);
+@@ -800,6 +962,18 @@
+     close_mods();
+ 
+     static const std::vector<ModContentTypeId> empty_content_types{};
++#ifdef RECOMP_STATIC_MODS
++    // Built-in mods first: their code is the executable's, so a file of the
++    // same mod on the card (an older setup's) can only fail its binary's
++    // check; it is refused as a duplicate instead.
++    for (const auto &mod_bytes : embedded_mod_bytes) {
++        std::string open_error_param;
++        ModOpenError open_error = open_mod_from_memory(mod_bytes.second, open_error_param, empty_content_types, true);
++        if (open_error != ModOpenError::Good) {
++            ret.emplace_back(mod_bytes.first, open_error, open_error_param);
++        }
++    }
++#endif
+     for (const auto& mod_path : std::filesystem::directory_iterator{mod_folder, std::filesystem::directory_options::skip_permission_denied, ec}) {
+         bool is_mod = false;
+         bool requires_manifest = true;
+@@ -829,6 +1003,7 @@
+         }
+     }
+ 
++#ifndef RECOMP_STATIC_MODS
+     for (const auto &mod_bytes : embedded_mod_bytes) {
+         if (opened_mods_by_id.contains(mod_bytes.first)) {
+             continue;
+@@ -840,6 +1015,7 @@
+             ret.emplace_back(mod_bytes.first, open_error, open_error_param);
+         }
+     }
++#endif
+ 
+     return ret;
+ }
+@@ -919,7 +1095,22 @@
+     // Register the default mod container type (.nrm) and allow it to have any content type by passing an empty vector.
+     register_container_type(std::string{ modpaths::default_mod_extension }, {}, true);
+ 
++#ifndef __3DS__
+     mod_configuration_thread = std::make_unique<std::thread>(&ModContext::dirty_mod_configuration_thread_process, this);
++#endif
++    // (The 3DS keeps whether each mod is on, its options and the game mode
++    // in its own settings file: mods.json and the mod option files are
++    // never written, and their thread, one of an application's 32, is not
++    // made.)
++}
++
++template <typename T>
++void recomp::mods::ModContext::queue_config(T&& item) {
++#ifndef __3DS__
++    mod_configuration_thread_queue.enqueue(std::forward<T>(item));
++#else
++    (void)item;
++#endif
+ }
+ 
+ void recomp::mods::ModContext::on_code_mod_enabled(ModContext& context, const ModHandle& mod) {
+@@ -933,9 +1124,11 @@
+ }
+ 
+ recomp::mods::ModContext::~ModContext() {
+-    mod_configuration_thread_queue.enqueue(ModConfigQueueEnd());
+-    mod_configuration_thread->join();
+-    mod_configuration_thread.reset();
++    if (mod_configuration_thread) {
++        mod_configuration_thread_queue.enqueue(ModConfigQueueEnd());
++        mod_configuration_thread->join();
++        mod_configuration_thread.reset();
++    }
+ }
+ 
+ recomp::mods::ModContentTypeId recomp::mods::ModContext::register_content_type(const ModContentType& type) {
+@@ -1034,6 +1227,22 @@
+ 
+     // Do nothing if mods have already been loaded and this mod isn't runtime toggleable.
+     if (!mod.is_runtime_toggleable() && mods_loaded) {
++#ifdef RECOMP_STATIC_MODS
++        // A baked code mod loaded for this session switches at once.
++        auto loaded_it = loaded_mods_by_id.find(mod_id);
++        if (loaded_it != loaded_mods_by_id.end() && !mod.manifest.custom_gamemode && static_mods_by_id.contains(mod_id)) {
++            if (enabled) {
++                enabled_mods.emplace(mod_id);
++            }
++            else {
++                enabled_mods.erase(mod_id);
++            }
++            recomp::mods::set_code_mod_active(loaded_it->second, enabled);
++            if (trigger_save) {
++                queue_config(ModConfigQueueSave());
++            }
++        }
++#endif
+         return;
+     }
+ 
+@@ -1148,7 +1357,7 @@
+     }
+ 
+     if (trigger_save) {
+-        mod_configuration_thread_queue.enqueue(ModConfigQueueSave());
++        queue_config(ModConfigQueueSave());
+     }
+ }
+ 
+@@ -1296,6 +1505,7 @@
+     return opened_mods[mod_index].manifest.mod_id;
+ }
+ 
++#ifndef RECOMP_STATIC_MODS
+ struct RegeneratedSection {
+     uint32_t rom_addr;
+     uint32_t ram_addr;
+@@ -1422,6 +1632,7 @@
+ 
+     return ret;
+ }
++#endif // !RECOMP_STATIC_MODS
+ 
+ void recomp::mods::ModContext::set_mod_index(const std::string &mod_game_id, const std::string &mod_id, size_t index) {
+     std::unique_lock lock(opened_mods_mutex);
+@@ -1473,7 +1684,7 @@
+         }
+     }
+ 
+-    mod_configuration_thread_queue.enqueue(ModConfigQueueSave());
++    queue_config(ModConfigQueueSave());
+ }
+ 
+ const recomp::config::ConfigSchema &recomp::mods::ModContext::get_mod_config_schema(const std::string &mod_id) const {
+@@ -1520,7 +1731,7 @@
+     mod.config.set_option_value(option_id, value);
+ 
+     // Notify the asynchronous thread it should save the configuration for this mod.
+-    mod_configuration_thread_queue.enqueue(ModConfigQueueSaveMod{ mod.manifest.mod_id });
++    queue_config(ModConfigQueueSaveMod{ mod.manifest.mod_id });
+ }
+ 
+ void recomp::mods::ModContext::set_mod_config_value(const std::string &mod_id, const std::string &option_id, const recomp::config::ConfigValueVariant &value) {
+@@ -1566,9 +1777,13 @@
+     return latest_game_mode;
+ }
+ 
++void recomp::mods::ModContext::set_session_excluded_mods(const std::unordered_set<std::string>& mod_ids) {
++    session_excluded_mods = mod_ids;
++}
++
+ void recomp::mods::ModContext::set_latest_game_mode_id(const std::string& game_mode_id) {
+     latest_game_mode = game_mode_id;
+-    mod_configuration_thread_queue.enqueue(ModConfigSetLatestGamemode());
++    queue_config(ModConfigSetLatestGamemode());
+ }
+ 
+ std::vector<recomp::mods::ModLoadErrorDetails> recomp::mods::ModContext::load_mods(const GameEntry& game_entry, const std::string& game_mode_id, uint8_t* rdram, int32_t load_address, uint32_t& ram_used) {
+@@ -1579,6 +1794,7 @@
+ 
+     std::span<const uint8_t> decompressed_rom{};
+ 
++#ifndef RECOMP_STATIC_MODS
+     // Decompress the rom if needed.
+     std::vector<uint8_t> decompressed_rom_data{};
+     if (game_entry.has_compressed_code) {
+@@ -1591,6 +1807,12 @@
+     else {
+         decompressed_rom = recomp::get_rom();
+     }
++    const bool hooks_available = !decompressed_rom.empty();
++#else
++    // Hooks run from the dispatch slots of instrumented functions: nothing is
++    // recompiled, so the decompressed ROM is not needed.
++    const bool hooks_available = true;
++#endif
+ 
+     // Collect the set of functions patched by the base recomp.
+     std::unordered_map<recomp_func_t*, recomp::overlays::BasePatchedFunction> base_patched_funcs = recomp::overlays::get_base_patched_funcs();
+@@ -1615,7 +1837,15 @@
+     // Find and load active mods.
+     for (size_t mod_index = 0; mod_index < opened_mods.size(); mod_index++) {
+         auto& mod = opened_mods[mod_index];
+-        if (mod.is_for_game(mod_game_index) && (enabled_mods.contains(mod.manifest.mod_id) || auto_enabled_mods.contains(mod.manifest.mod_id))) {
++#ifdef RECOMP_STATIC_MODS
++        // Baked code mods load whether enabled or not, and switch on and off
++        // while the game runs (enable_mod): their code is in the executable.
++        const bool resident = !mod.manifest.custom_gamemode && static_mods_by_id.contains(mod.manifest.mod_id);
++#else
++        const bool resident = false;
++#endif
++        if (mod.is_for_game(mod_game_index) && (enabled_mods.contains(mod.manifest.mod_id) || auto_enabled_mods.contains(mod.manifest.mod_id) || resident) &&
++            !session_excluded_mods.contains(mod.manifest.mod_id)) {
+             // Only load gamemode mods if the current gamemode matches the mod id.
+             if (!mod.manifest.custom_gamemode || game_mode_id == mod.manifest.mod_id) {
+                 active_mods.push_back(mod_index);
+@@ -1660,8 +1890,17 @@
+         return ret;
+     }
+ 
+-    // Apply a ROM patch if one was found.
+-    if (rom_patch_mod_index != (size_t)-1) {
++    // Apply a ROM patch if one was found. The host's ROM file stands for a
++    // game mode's patch only; another mod's patch is read and goes to the
++    // patch handler (or into the ROM in memory).
++    if (rom_patch_mod_index != (size_t)-1 && rom_file_handler != nullptr && opened_mods[rom_patch_mod_index].manifest.custom_gamemode) {
++        auto& mod = opened_mods[rom_patch_mod_index];
++        if (!rom_file_handler(mod.manifest.mod_id, mod.manifest.mod_root_path)) {
++            ret.emplace_back(mod.manifest.mod_id, ModLoadError::FailedToLoadPatch, std::string{});
++            return ret;
++        }
++    }
++    else if (rom_patch_mod_index != (size_t)-1) {
+         auto& mod = opened_mods[rom_patch_mod_index];
+         
+         bool patch_exists;
+@@ -1674,13 +1913,22 @@
+             return ret;
+         }
+         
+-        auto patch_result = recomp::patcher::patch_rom(recomp::get_rom(), std::span{ reinterpret_cast<const uint8_t*>(patch_data.data()), patch_data.size() }, patched_rom);
+-        if (patch_result != recomp::patcher::PatcherResult::Success) {
+-            ret.emplace_back(mod.manifest.mod_id, ModLoadError::FailedToLoadPatch, std::string{});
+-            return ret;
++        const std::span<const uint8_t> patch_span{ reinterpret_cast<const uint8_t*>(patch_data.data()), patch_data.size() };
++        if (rom_patch_handler != nullptr) {
++            if (!rom_patch_handler(mod.manifest.mod_id, patch_span)) {
++                ret.emplace_back(mod.manifest.mod_id, ModLoadError::FailedToLoadPatch, std::string{});
++                return ret;
++            }
+         }
++        else {
++            auto patch_result = recomp::patcher::patch_rom(recomp::get_rom(), patch_span, patched_rom);
++            if (patch_result != recomp::patcher::PatcherResult::Success) {
++                ret.emplace_back(mod.manifest.mod_id, ModLoadError::FailedToLoadPatch, std::string{});
++                return ret;
++            }
+ 
+-        recomp::set_rom_contents(std::move(patched_rom));
++            recomp::set_rom_contents(std::move(patched_rom));
++        }
+     }
+ 
+     // Check that mod dependencies are met.
+@@ -1711,7 +1959,7 @@
+         auto& mod = opened_mods[mod_index];
+         std::string cur_error_param;
+         size_t base_event_index = num_events;
+-        CodeModLoadError cur_error = init_mod_code(rdram, section_vrom_map, mod, load_address, !decompressed_rom.empty(), cur_ram_used, cur_error_param);
++        CodeModLoadError cur_error = init_mod_code(rdram, section_vrom_map, mod, load_address, hooks_available, cur_ram_used, cur_error_param);
+         if (cur_error != CodeModLoadError::Good) {
+             if (cur_error_param.empty()) {
+                 ret.emplace_back(mod.manifest.mod_id, ModLoadError::FailedToLoadCode, error_to_string(cur_error));
+@@ -1788,6 +2036,17 @@
+         return ret;
+     }
+ 
++#ifdef RECOMP_STATIC_MODS
++    // Loaded code mods start in their enabled state.
++    for (size_t mod_index : loaded_code_mods) {
++        const std::string& id = opened_mods[mod_index].manifest.mod_id;
++        recomp::mods::set_code_mod_active(mod_index, enabled_mods.contains(id) || auto_enabled_mods.contains(id) || opened_mods[mod_index].manifest.custom_gamemode);
++    }
++    // Hooks were bound to their functions' dispatch slots with the mods' code.
++    for (const auto& [def, index] : hook_slots) {
++        recomp::mods::set_hook_type(index, def.at_return);
++    }
++#else
+     // Regenerate any remaining hook slots that weren't handled during mod recompilation.
+ 
+     // List of unprocessed hooks and their hook index. Also set up which hooks are return hooks.
+@@ -1820,6 +2079,7 @@
+             return ret;
+         }
+     }
++#endif
+ 
+     finish_event_setup(*this);
+     finish_hook_setup(*this);
+@@ -1828,6 +2088,7 @@
+     return ret;
+ }
+ 
++#ifndef RECOMP_STATIC_MODS
+ template <bool patched_regenlist>
+ std::vector<recomp::mods::ModLoadErrorDetails> build_regen_list(
+     const std::vector<std::pair<recomp::mods::HookDefinition, size_t>>& sorted_unprocessed_hooks,
+@@ -2143,6 +2404,7 @@
+ 
+     return ret;
+ }
++#endif // !RECOMP_STATIC_MODS
+ 
+ void recomp::mods::ModContext::check_dependencies(recomp::mods::ModHandle& mod, std::vector<std::pair<recomp::mods::ModLoadError, std::string>>& errors) {
+     errors.clear();
+@@ -2184,7 +2446,23 @@
+     
+     // Load the binary data from the file provided in the manifest.
+     bool binary_exists = false;
++#ifdef RECOMP_STATIC_MODS
++    // The binary is not held in memory (Dinosaur Planet's mod is 42 MB, more
++    // than a console has to spare beside its RDRAM): the symbol parser gets
++    // no bytes (the code is baked into the executable) and the sections are
++    // streamed into RDRAM below.
++    std::vector<char> binary_data;
++    // Or from the host (set_mod_binary_source), for a mod built in without it.
++    bool binary_from_host = false;
++    {
++        bool host_has = false;
++        uint64_t host_size = 0;
++        binary_from_host = mod_binary_source != nullptr && mod_binary_source(mod.manifest.mod_id, nullptr, nullptr, host_has, host_size) && host_has;
++    }
++    binary_exists = binary_from_host || mod.manifest.file_handle->file_exists(std::string{ modpaths::binary_path });
++#else
+     std::vector<char> binary_data = mod.manifest.file_handle->read_file(std::string{ modpaths::binary_path }, binary_exists);
++#endif
+ 
+     if (binary_syms_exists && !binary_exists) {
+         return CodeModLoadError::HasSymsButNoBinary;
+@@ -2247,9 +2525,11 @@
+             mod.section_load_addresses[section_index] = section.ram_addr;
+         }
+         else {
++#ifndef RECOMP_STATIC_MODS
+             for (size_t i = 0; i < section.size; i++) {
+                 MEM_B(i, (gpr)cur_section_addr) = binary_data[section.rom_addr + i];
+             }
++#endif
+             mod.section_load_addresses[section_index] = cur_section_addr;
+             // Calculate the bss section's address based on the size of this section.
+             cur_section_addr += section.size;
+@@ -2266,6 +2546,52 @@
+         }
+     }
+ 
++#ifdef RECOMP_STATIC_MODS
++    // The sections' bytes, streamed out of the mod's file straight into RDRAM
++    // at the addresses just laid out.
++    {
++        struct StreamState {
++            uint8_t* rdram;
++            const std::vector<N64Recomp::Section>* sections;
++            const std::vector<uint32_t>* load_addresses;
++            uint64_t hash;
++            uint64_t next_offset;
++            bool in_order;
++        } st{ rdram, &mod_sections, &mod.section_load_addresses, 0xCBF29CE484222325ull, 0, true };
++        auto section_sink = [](void* opaque, uint64_t file_offset, const void* bytes, size_t count) -> bool {
++            StreamState* s = static_cast<StreamState*>(opaque);
++            uint8_t* rdram = s->rdram;
++            const uint8_t* src = static_cast<const uint8_t*>(bytes);
++            // The whole file's hash (recomp_static_mod_hash), the bytes in order.
++            if (file_offset != s->next_offset) s->in_order = false;
++            s->next_offset = file_offset + count;
++            for (size_t i = 0; i < count; i++) { s->hash ^= src[i]; s->hash *= 0x100000001B3ull; }
++            for (size_t k = 0; k < s->sections->size(); k++) {
++                const N64Recomp::Section& section = (*s->sections)[k];
++                if (section.fixed_address) continue;
++                const uint64_t lo = section.rom_addr, hi = (uint64_t)section.rom_addr + section.size;
++                const uint64_t a = file_offset > lo ? file_offset : lo;
++                const uint64_t b = (file_offset + count) < hi ? (file_offset + count) : hi;
++                for (uint64_t off = a; off < b; off++) {
++                    MEM_B(off - lo, (gpr)(*s->load_addresses)[k]) = src[off - file_offset];
++                }
++            }
++            return true;
++        };
++        bool exists = false;
++        uint64_t size = 0;
++        const bool read = binary_from_host
++            ? mod_binary_source(mod.manifest.mod_id, section_sink, &st, exists, size)
++            : mod.manifest.file_handle->read_file_to(std::string{ modpaths::binary_path }, section_sink, &st, exists, size);
++        if (!read || !exists) {
++            return CodeModLoadError::FailedToParseSyms;
++        }
++        for (const N64Recomp::Section& section : mod_sections) {
++            if (!section.fixed_address && (uint64_t)section.rom_addr + section.size > size) return CodeModLoadError::FailedToParseSyms;
++        }
++        mod.streamed_binary_hash = st.in_order ? st.hash : 0;
++    }
++#endif
+     // Iterate over each section again after loading them to perform R_MIPS_32 relocations.
+     for (size_t section_index = 0; section_index < mod_sections.size(); section_index++) {
+         const auto& section = mod_sections[section_index];
+@@ -2367,6 +2693,28 @@
+         .reference_section_addresses = section_addresses,
+     };
+ 
++#ifdef RECOMP_STATIC_MODS
++    // The code baked into the executable for this mod, built from this very mod binary.
++    (void)entry_func_hooks; (void)return_func_hooks;
++    {
++        auto find_it = static_mods_by_id.find(mod.manifest.mod_id);
++        if (find_it == static_mods_by_id.end()) {
++            error_param = mod.manifest.mod_id;
++            return CodeModLoadError::NotBuiltIn;
++        }
++        // The binary was streamed into RDRAM (never in memory): its hash was taken as it went by.
++        if (mod.streamed_binary_hash != find_it->second->binary_hash) {
++            error_param = mod.manifest.mod_id;
++            return CodeModLoadError::BuiltInVersionMismatch;
++        }
++        mod.code_handle = std::make_unique<StaticCodeHandle>(find_it->second, *mod.recompiler_context, handle_inputs);
++        if (!mod.code_handle->good()) {
++            mod.code_handle.reset();
++            error_param = mod.manifest.mod_id;
++            return CodeModLoadError::BuiltInVersionMismatch;
++        }
++    }
++#else
+     // Use a dynamic library code handle. This feature isn't meant to be used by end users, but provides a more debuggable
+     // experience than the live recompiler for mod developers.
+     // Enabled if the mod's filename ends with ".offline.nrm".
+@@ -2408,6 +2756,7 @@
+             return CodeModLoadError::FailedToRecompile;
+         }
+     }
++#endif
+ 
+     // Load any native libraries specified by the mod and validate/register the expors.
+     std::filesystem::path parent_path = mod.manifest.mod_root_path.parent_path();
+@@ -2475,7 +2824,11 @@
+                 recomp_func_ext_t* func_ext_ptr = recomp::overlays::get_ext_base_export(imported_func.base.name);
+                 did_find_func = func_ext_ptr != nullptr;
+                 if (did_find_func) {
++#ifdef RECOMP_STATIC_MODS
++                    func_ptr = static_cast<StaticCodeHandle*>(mod.code_handle.get())->bind_ext_import(import_index, func_ext_ptr, mod_index);
++#else
+                     func_ptr = shim_functions.emplace_back(std::make_unique<N64Recomp::ShimFunction>(func_ext_ptr, mod_index)).get()->get_func();
++#endif
+                 }
+             }
+             func_handle = func_ptr;
+@@ -2492,8 +2845,16 @@
+             else {
+                 auto find_optional_it = mod.manifest.dependencies_by_id.find(dependency_id);
+                 if (find_optional_it != mod.manifest.dependencies_by_id.end()) {
++#if UINTPTR_MAX > 0xFFFFFFFFu
+                     uintptr_t shim_argument = ((import_index & 0xFFFFFFFFu) << 32) | (mod_index & 0xFFFFFFFFu);
++#else
++                    uintptr_t shim_argument = ((import_index & 0xFFFFu) << 16) | (mod_index & 0xFFFFu);
++#endif
++#ifdef RECOMP_STATIC_MODS
++                    func_handle = static_cast<StaticCodeHandle*>(mod.code_handle.get())->bind_ext_import(import_index, unmet_dependency_handler, shim_argument);
++#else
+                     func_handle = shim_functions.emplace_back(std::make_unique<N64Recomp::ShimFunction>(unmet_dependency_handler, shim_argument)).get()->get_func();
++#endif
+                     did_find_func = true;
+                 }
+                 else {
+@@ -2588,6 +2949,18 @@
+         // Register the function handle for this hook slot.
+         GenericFunction func = mod.code_handle->get_function_handle(cur_hook.func_index);
+         recomp::mods::register_hook(find_it->second, mod_index, func);
++
++#ifdef RECOMP_STATIC_MODS
++        // The hooked function's dispatch slot runs the hook slot.
++        StaticDispatchSlot* slot = claim_static_dispatch_slot(def.section_rom, def.function_vram);
++        if (slot == nullptr) {
++            std::stringstream error_param_stream{};
++            error_param_stream << std::hex << "section: 0x" << def.section_rom << " func: 0x" << std::setfill('0') << std::setw(8) << def.function_vram;
++            error_param = error_param_stream.str();
++            return CodeModLoadError::NotInstrumented;
++        }
++        (def.at_return ? slot->return_hook : slot->entry_hook) = find_it->second;
++#endif
+     }
+ 
+     // Populate the relocated section addresses for the mod.
+@@ -2628,6 +3001,19 @@
+             return CodeModLoadError::ModConflict;
+         }
+ 
++#ifdef RECOMP_STATIC_MODS
++        // Redirect the function through its dispatch slot.
++        StaticDispatchSlot* slot = claim_static_dispatch_slot(replacement.original_section_vrom, replacement.original_vram);
++        if (slot == nullptr) {
++            std::stringstream error_param_stream{};
++            error_param_stream << std::hex << "section: 0x" << replacement.original_section_vrom << " func: 0x" << std::setfill('0') << std::setw(8) << replacement.original_vram;
++            error_param = error_param_stream.str();
++            return CodeModLoadError::NotInstrumented;
++        }
++        slot->replacement = std::get<recomp_func_t*>(mod.code_handle->get_function_handle(replacement.func_index));
++        slot->replacement_mod = mod_index;
++        patched_funcs[to_replace].mod_id = mod.manifest.mod_id;
++#else
+         // Copy the original bytes so they can be restored later after the mod is unloaded.
+         PatchData& cur_replacement_data = patched_funcs[to_replace];
+         memcpy(cur_replacement_data.replaced_bytes.data(), reinterpret_cast<void*>(to_replace), cur_replacement_data.replaced_bytes.size());
+@@ -2635,20 +3021,27 @@
+ 
+         // Patch the function to redirect it to the replacement.
+         patch_func(to_replace, mod.code_handle->get_function_handle(replacement.func_index));
++#endif
+     }
+ 
+     return CodeModLoadError::Good;
+ }
+ 
+ void recomp::mods::ModContext::unload_mods() {
++#ifdef RECOMP_STATIC_MODS
++    reset_static_dispatch();
++#else
+     for (auto& [replacement_func, replacement_data] : patched_funcs) {
+         unpatch_func(reinterpret_cast<void*>(replacement_func), replacement_data);
+     }
++#endif
+     patched_funcs.clear();
+     loaded_mods_by_id.clear();
+     hook_slots.clear();
+     processed_hook_slots.clear();
++#ifndef RECOMP_STATIC_MODS
+     shim_functions.clear();
++#endif
+     recomp::mods::reset_events();
+     recomp::mods::reset_hooks();
+     num_events = recomp::overlays::num_base_events();
+@@ -2656,8 +3049,13 @@
+ }
+ 
+ void recomp::mods::unmet_dependency_handler(uint8_t* rdram, recomp_context* ctx, uintptr_t arg) {
++#if UINTPTR_MAX > 0xFFFFFFFFu
+     size_t caller_mod_index = (arg >>  0) & uint64_t(0xFFFFFFFF);
+     size_t import_index =     (arg >> 32) & uint64_t(0xFFFFFFFF);
++#else
++    size_t caller_mod_index = (arg >>  0) & 0xFFFFu;
++    size_t import_index =     (arg >> 16) & 0xFFFFu;
++#endif
+ 
+     std::string mod_name = recomp::mods::get_mod_display_name(caller_mod_index);
+     std::pair<std::string, std::string> import_info = recomp::mods::get_mod_import_info(caller_mod_index, import_index);
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/src/mods_stub.cpp b/librecomp/src/mods_stub.cpp
+--- a/librecomp/src/mods_stub.cpp	1969-12-31 20:00:00.000000000 -0400
++++ b/librecomp/src/mods_stub.cpp	2026-11-23 10:03:25.088648591 -0400
+@@ -0,0 +1,31 @@
++// Stand-ins for the mod system when it is compiled out (RECOMP_NO_MODS):
++// platforms with no dynamic loading, page protection or spare memory, such
++// as the 3DS. The recompiled patches still call recomp_trigger_event for
++// every declared event, so that has to exist and do nothing.
++#include <cstdint>
++#include <filesystem>
++#include <string>
++#include <vector>
++
++#include "librecomp/mods.hpp"
++#include "recomp.h"
++
++namespace recomp::mods {
++    void initialize_mods() {}
++    void scan_mods() {}
++    void close_mods() {}
++    void register_config_exports() {}
++    void register_hook_exports() {}
++    void set_latest_game_mode_id(const std::string&) {}
++    std::vector<ModDetails> get_all_mod_details(const std::string&) { return {}; }
++    bool is_mod_enabled(const std::string&) { return false; }
++    bool is_mod_auto_enabled(const std::string&) { return false; }
++}
++
++extern "C" {
++    uint32_t builtin_base_event_index = 0;
++
++    void recomp_trigger_event(uint8_t* rdram, recomp_context* ctx, uint32_t event_index) {
++        (void)rdram; (void)ctx; (void)event_index;
++    }
++}
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/src/pi.cpp b/librecomp/src/pi.cpp
+--- a/librecomp/src/pi.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/src/pi.cpp	2026-11-30 16:29:57.125627591 -0400
+@@ -1,4 +1,5 @@
+ #include <memory>
++#include <algorithm>
+ #include <fstream>
+ #include <array>
+ #include <cstring>
+@@ -8,13 +9,34 @@
+ #include "librecomp/addresses.hpp"
+ #include "librecomp/game.hpp"
+ #include "librecomp/files.hpp"
++#include "librecomp/overlays.hpp"
+ #include <ultramodern/ultra64.h>
+ #include <ultramodern/ultramodern.hpp>
++// mm_prof_tag: nome da chamada de libultra no game-profile do rt64-3ds (Mischief Makers 3DS, scripts/patch_prof_host.py)
++extern const char* volatile recomp3ds_trace_func;
++namespace { struct MmProfTag { const char* prev; explicit MmProfTag(const char* n) : prev(recomp3ds_trace_func) { recomp3ds_trace_func = n; }
++    ~MmProfTag() { recomp3ds_trace_func = prev; } }; }
+ 
+ static std::vector<uint8_t> rom;
++static const recomp::RomStream* rom_stream = nullptr;
++static bool rom_stream_open = false;
+ 
+ bool recomp::is_rom_loaded() {
+-    return !rom.empty();
++    return !rom.empty() || rom_stream_open;
++}
++
++void recomp::set_rom_stream(const RomStream* stream) {
++    rom_stream = stream;
++}
++
++const recomp::RomStream* recomp::get_rom_stream() {
++    return rom_stream;
++}
++
++bool recomp::open_rom_stream(const std::filesystem::path& path) {
++    uint64_t size = 0;
++    rom_stream_open = rom_stream != nullptr && rom_stream->open(path, &size) && size != 0;
++    return rom_stream_open;
+ }
+ 
+ void recomp::set_rom_contents(std::vector<uint8_t>&& new_rom) {
+@@ -34,12 +56,15 @@
+ }
+ 
+ extern "C" void __osPiGetAccess_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:__osPiGetAccess"};
+ }
+ 
+ extern "C" void __osPiRelAccess_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:__osPiRelAccess"};
+ }
+ 
+ extern "C" void osCartRomInit_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osCartRomInit"};
+     OSPiHandle* handle = TO_PTR(OSPiHandle, recomp::cart_handle);
+     handle->type = 0; // cart
+     handle->baseAddress = phys_to_k1(recomp::rom_base);
+@@ -49,6 +74,7 @@
+ }
+ 
+ extern "C" void osDriveRomInit_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osDriveRomInit"};
+     OSPiHandle* handle = TO_PTR(OSPiHandle, recomp::drive_handle);
+     handle->type = 1; // bulk
+     handle->baseAddress = phys_to_k1(recomp::drive_base);
+@@ -58,26 +84,81 @@
+ }
+ 
+ extern "C" void osCreatePiManager_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osCreatePiManager"};
+     ;
+ }
+ 
++// mm_dma_stats: bytes, chamadas e ticks do do_rom_read (Mischief Makers 3DS, perfil)
++extern "C" { volatile uint32_t mm_dma_bytes = 0, mm_dma_calls = 0; volatile uint64_t mm_dma_ticks = 0; }
++extern "C" uint64_t svcGetSystemTick(void);
++namespace { struct MmDmaTimer { uint64_t t0 = svcGetSystemTick(); size_t n; explicit MmDmaTimer(size_t n_) : n(n_) {}
++    ~MmDmaTimer() { mm_dma_bytes += n; mm_dma_calls++; mm_dma_ticks += svcGetSystemTick() - t0; } }; }
++
++// mm_rom_copy_words: ROM big-endian -> RDRAM swizzled, uma palavra por vez (Mischief Makers 3DS).
++// shortcut: destino em KSEG0 (0x80000000+), como o MEM_B; a cauda (< 4 bytes) vai byte a byte.
++static void mm_rom_copy_words(uint8_t* rdram, gpr ram_address, const uint8_t* src, size_t n) {
++    uint8_t* dst = rdram + ((uint32_t)ram_address - 0x80000000u);
++    const size_t words = n / 4;
++    for (size_t w = 0; w < words; w++) {
++        uint32_t v;
++        memcpy(&v, src + w * 4, 4);
++        v = __builtin_bswap32(v);
++        memcpy(dst + w * 4, &v, 4);
++    }
++    for (size_t i = words * 4; i < n; i++) {
++        MEM_B(i, ram_address) = src[i];
++    }
++}
++
+ void recomp::do_rom_read(uint8_t* rdram, gpr ram_address, uint32_t physical_addr, size_t num_bytes) {
++    MmDmaTimer mm_dma_timer_{num_bytes};
+     // TODO use word copies when possible
+ 
+     // TODO handle misaligned DMA
+     assert((physical_addr & 0x1) == 0 && "Only PI DMA from aligned ROM addresses is currently supported");
+     assert((ram_address & 0x7) == 0 && "Only PI DMA to aligned RDRAM addresses is currently supported");
+-    uint8_t* rom_addr = rom.data() + physical_addr - recomp::rom_base;
+-    for (size_t i = 0; i < num_bytes; i++) {
+-        MEM_B(i, ram_address) = *rom_addr;
+-        rom_addr++;
++    if (rom_stream_open) {
++        // Through a buffer in pieces, then a byte at a time as below (RDRAM
++        // is byte-swizzled).
++        static uint8_t buf[0x4000];
++        static std::mutex buf_mutex;
++        std::lock_guard lock{ buf_mutex };
++        const uint64_t offset = physical_addr - recomp::rom_base;
++        for (size_t done = 0; done < num_bytes;) {
++            const size_t n = std::min(num_bytes - done, sizeof(buf));
++            rom_stream->read(offset + done, buf, n);
++            mm_rom_copy_words(rdram, ram_address + (gpr)done, buf, n);
++            done += n;
++        }
++        return;
+     }
++    uint8_t* rom_addr = rom.data() + physical_addr - recomp::rom_base;
++    mm_rom_copy_words(rdram, ram_address, rom_addr, num_bytes);
++
++    // Register any recompiled code sections whose ROM range this DMA just
++    // landed into RDRAM. N64Recomp emits no per-call-site overlay-load hooks
++    // for this title, so without this a runtime DMA of overlay code (e.g.
++    // Mischief Makers' world/level object code DMA'd raw to 0x801B9900) would
++    // copy the bytes but leave func_map empty for that region — the next
++    // indirect jump into the overlay then aborts in get_function(). This is
++    // the symmetric counterpart to the load_overlays() call the init path
++    // makes for the boot DMA. load_overlays() is a no-op for DMAs that don't
++    // overlap a code section (assets, dispatch tables, saves), so it is safe
++    // to run on every ROM read.
++    load_overlays(physical_addr - recomp::rom_base, (int32_t)ram_address, (uint32_t)num_bytes);
+ }
+ 
+ void recomp::do_rom_pio(uint8_t* rdram, gpr ram_address, uint32_t physical_addr) {
+     assert((physical_addr & 0x3) == 0 && "PIO not 4-byte aligned in device, currently unsupported");
+     assert((ram_address & 0x3) == 0 && "PIO not 4-byte aligned in RDRAM, currently unsupported");
+-    uint8_t* rom_addr = rom.data() + physical_addr - recomp::rom_base;
++    uint8_t word[4];
++    uint8_t* rom_addr = word;
++    if (rom_stream_open) {
++        rom_stream->read(physical_addr - recomp::rom_base, word, sizeof(word));
++    }
++    else {
++        rom_addr = rom.data() + physical_addr - recomp::rom_base;
++    }
+     MEM_B(0, ram_address) = *rom_addr++;
+     MEM_B(1, ram_address) = *rom_addr++;
+     MEM_B(2, ram_address) = *rom_addr++;
+@@ -86,7 +167,7 @@
+ 
+ struct {
+     std::vector<char> save_buffer;
+-    std::thread saving_thread;
++    ultramodern::HostThread saving_thread;
+     std::filesystem::path save_file_path;
+     moodycamel::LightweightSemaphore write_sempahore;
+     // Used to tell the saving thread that a file swap is pending.
+@@ -163,6 +244,9 @@
+ }
+ 
+ void save_write_ptr(const void* in, uint32_t offset, uint32_t count) {
++    if (!recomp::save_writes_enabled()) {
++        return;
++    }
+     assert(offset + count <= save_context.save_buffer.size());
+ 
+     {
+@@ -174,6 +258,9 @@
+ }
+ 
+ void save_write(RDRAM_ARG PTR(void) rdram_address, uint32_t offset, uint32_t count) {
++    if (!recomp::save_writes_enabled()) {
++        return;
++    }
+     assert(offset + count <= save_context.save_buffer.size());
+ 
+     {
+@@ -196,6 +283,9 @@
+ }
+ 
+ void save_clear(uint32_t start, uint32_t size, char value) {
++    if (!recomp::save_writes_enabled()) {
++        return;
++    }
+     assert(start + size < save_context.save_buffer.size());
+ 
+     {
+@@ -247,7 +337,7 @@
+ 
+     read_save_file();
+ 
+-    save_context.saving_thread = std::thread{saving_thread_func, PASS_RDRAM};
++    save_context.saving_thread = ultramodern::HostThread{ultramodern::HostThreadKind::Saving, [=]() { saving_thread_func(PASS_RDRAM1); }};
+ }
+ 
+ void ultramodern::change_save_file(const std::u8string& subfolder, const std::u8string& name) {
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/src/recomp.cpp b/librecomp/src/recomp.cpp
+--- a/librecomp/src/recomp.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/src/recomp.cpp	2026-11-30 09:11:24.690705262 -0400
+@@ -14,6 +14,7 @@
+ #include <cinttypes>
+ #include <cuchar>
+ #include <charconv>
++#include <atomic>
+ 
+ #include "recomp.h"
+ #include "librecomp/overlays.hpp"
+@@ -23,11 +24,15 @@
+ #include "ultramodern/error_handling.hpp"
+ #include "librecomp/addresses.hpp"
+ #include "librecomp/mods.hpp"
++#if !defined(RECOMP_NO_MODS) && !defined(RECOMP_STATIC_MODS)
+ #include "recompiler/live_recompiler.h"
++#endif
+ 
+ #ifdef _WIN32
+ #    define WIN32_LEAN_AND_MEAN
+ #    include <Windows.h>
++#elif defined(__3DS__)
++#    include <cstdlib>
+ #else
+ #    include <sys/mman.h>
+ #endif
+@@ -47,18 +52,23 @@
+ // Mutexes
+ std::mutex game_roms_mutex;
+ std::mutex current_game_mutex;
++#ifndef RECOMP_NO_MODS
+ std::mutex mod_context_mutex{};
++#endif
+ 
+ // Global variables
+ std::filesystem::path config_path;
+ // Maps game_id to the game's entry.
+ std::unordered_map<std::u8string, recomp::GameEntry> game_roms {};
+ // The global mod context.
++#ifndef RECOMP_NO_MODS
+ std::unique_ptr<recomp::mods::ModContext> mod_context = std::make_unique<recomp::mods::ModContext>();
++#endif
+ // The project's version.
+ recomp::Version project_version;
+ // The current game's save type.
+ recomp::SaveType save_type = recomp::SaveType::None;
++std::atomic_bool save_writes_are_enabled{true};
+ 
+ std::u8string recomp::GameEntry::stored_filename() const {
+     return game_id + u8".z64";
+@@ -82,31 +92,54 @@
+         std::lock_guard<std::mutex> lock(game_roms_mutex);
+         game_roms.insert({ entry.game_id, entry });
+     }
++#ifndef RECOMP_NO_MODS
+     if (!entry.mod_game_id.empty()) {
+         std::lock_guard<std::mutex> lock(mod_context_mutex);
+         mod_context->register_game(entry.mod_game_id);
+     }
++#endif
+     return true;
+ }
+ 
++#ifndef RECOMP_NO_MODS
++static bool create_mods_folder = true;
++
++void recomp::mods::set_create_mods_folder(bool create) {
++    create_mods_folder = create;
++}
++
+ void recomp::mods::initialize_mods() {
++#ifndef RECOMP_STATIC_MODS
+     N64Recomp::live_recompiler_init();
+-    std::filesystem::create_directories(config_path / mods_directory);
++#endif
++    if (create_mods_folder) {
++        std::filesystem::create_directories(config_path / mods_directory);
++    }
++#ifndef __3DS__
++    // The 3DS keeps mod options in its own settings file and never writes
++    // here: no empty folder for the player to wonder about.
+     std::filesystem::create_directories(config_path / mod_config_directory);
++#endif
+     mod_context->set_mods_config_path(config_path / "mods.json");
+     mod_context->set_mod_config_directory(config_path / mod_config_directory);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ void recomp::mods::register_embedded_mod(const std::string &mod_id, std::span<const uint8_t> mod_bytes) {
+     std::lock_guard<std::mutex> lock(mod_context_mutex);
+     mod_context->register_embedded_mod(mod_id, mod_bytes);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ void recomp::mods::register_deprecated_mod(const std::string& mod_id, recomp::mods::DeprecationStatus deprecation_status, const Version& maximum_version) {
+     std::lock_guard<std::mutex> lock(mod_context_mutex);
+     mod_context->register_deprecated_mod(mod_id, deprecation_status, maximum_version);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ void recomp::mods::scan_mods() {
+     std::vector<recomp::mods::ModOpenErrorDetails> mod_open_errors;
+     {
+@@ -119,47 +152,62 @@
+ 
+     mod_context->load_mods_config();
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ void recomp::mods::close_mods() {
+     {
+         std::lock_guard mod_lock{ mod_context_mutex };
+         mod_context->close_mods();
+     }
+ }
++#endif
+ 
+ std::filesystem::path recomp::mods::get_mods_directory() {
+     return config_path / mods_directory;
+ }
+ 
++#ifndef RECOMP_NO_MODS
+ recomp::mods::ModContentTypeId recomp::mods::register_mod_content_type(const ModContentType& type) {
+     std::lock_guard mod_lock{ mod_context_mutex };
+     return mod_context->register_content_type(type);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ bool recomp::mods::register_mod_container_type(const std::string& extension, const std::vector<ModContentTypeId>& content_types, bool requires_manifest) {
+     std::lock_guard mod_lock{ mod_context_mutex };
+     return mod_context->register_container_type(extension, content_types, requires_manifest);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ std::string recomp::mods::get_mod_display_name(size_t mod_index) {
+     std::lock_guard mod_lock{ mod_context_mutex };
+     return mod_context->get_mod_display_name(mod_index);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ std::filesystem::path recomp::mods::get_mod_path(size_t mod_index) {
+     std::lock_guard mod_lock{ mod_context_mutex };
+     return mod_context->get_mod_path(mod_index);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ std::pair<std::string, std::string> recomp::mods::get_mod_import_info(size_t mod_index, size_t import_index) {
+     std::lock_guard mod_lock{ mod_context_mutex };
+     return mod_context->get_mod_import_info(mod_index, import_index);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ recomp::mods::DependencyStatus recomp::mods::is_dependency_met(size_t mod_index, const std::string& dependency_id) {
+     std::lock_guard mod_lock{ mod_context_mutex };
+     return mod_context->is_dependency_met(mod_index, dependency_id);
+ }
++#endif
+ 
+ bool check_hash(const std::vector<uint8_t>& rom_data, uint64_t expected_hash) {
+     uint64_t calculated_hash = XXH3_64bits(rom_data.data(), rom_data.size());
+@@ -194,12 +242,38 @@
+     return true;
+ }
+ 
+-bool check_stored_rom(const recomp::GameEntry& game_entry) {
+-    std::vector stored_rom_data = read_file(config_path / game_entry.stored_filename());
++// A file's hash, read in pieces: the ROM need not fit in memory whole (a ROM
++// kept on storage never does), and the check leaves nothing allocated.
++static bool check_file_hash(const std::filesystem::path& path, uint64_t expected_hash) {
++    std::ifstream file{ path, std::ios::binary };
++    if (!file.good()) {
++        return false;
++    }
++    XXH3_state_t* state = XXH3_createState();
++    XXH3_64bits_reset(state);
++    std::vector<char> buf(1 << 16);
++    size_t total = 0;
++    while (file) {
++        file.read(buf.data(), buf.size());
++        const std::streamsize got = file.gcount();
++        if (got > 0) {
++            XXH3_64bits_update(state, buf.data(), (size_t)got);
++            total += (size_t)got;
++        }
++    }
++    const uint64_t hash = XXH3_64bits_digest(state);
++    XXH3_freeState(state);
++    return total != 0 && hash == expected_hash;
++}
+ 
+-    if (!check_hash(stored_rom_data, game_entry.rom_hash)) {
++bool check_stored_rom(const recomp::GameEntry& game_entry) {
++    if (!check_file_hash(config_path / game_entry.stored_filename(), game_entry.rom_hash)) {
++#ifndef __3DS__
+         // Incorrect hash, remove the stored ROM file if it exists.
+         std::filesystem::remove(config_path / game_entry.stored_filename());
++#endif
++        // (On the 3DS the stored ROM is the player's own file, put there by
++        // hand: one of the wrong version stays for the player to replace.)
+         return false;
+     }
+ 
+@@ -226,6 +300,12 @@
+     if (find_it == game_roms.end()) {
+         return false;
+     }
++
++    if (recomp::get_rom_stream() != nullptr) {
++        // Kept on storage: check_all_stored_roms hashed it at start, and
++        // hashing it again would read the whole file once more.
++        return valid_game_roms.contains(game_id) && recomp::open_rom_stream(config_path / find_it->second.stored_filename());
++    }
+     
+     std::vector<uint8_t> stored_rom_data = read_file(config_path / find_it->second.stored_filename());
+ 
+@@ -520,7 +600,10 @@
+     MEM_W(osTvType, 0) = 1; // NTSC
+     MEM_W(osRomBase, 0) = 0xB0000000u; // standard rom base
+     MEM_W(osResetType, 0) = 0; // cold reset
+-    MEM_W(osMemSize, 0) = 8 * 1024 * 1024; // 8MB
++#ifndef RECOMP_OS_MEM_SIZE  // [Proton] Turok 2 3DS: 4 MB = sem Expansion Pak (o jogo fica em 320x240, sem hi-res)
++#define RECOMP_OS_MEM_SIZE (8 * 1024 * 1024)
++#endif
++    MEM_W(osMemSize, 0) = RECOMP_OS_MEM_SIZE; // 8MB por padrão
+ }
+ 
+ std::u8string recomp::current_game_id() {
+@@ -560,35 +643,47 @@
+     current_game.reset();
+ }
+ 
++#ifndef RECOMP_NO_MODS
+ void recomp::mods::enable_mod(const std::string& mod_id, bool enabled) {
+     std::lock_guard lock { mod_context_mutex };
+     return mod_context->enable_mod(mod_id, enabled, true);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ bool recomp::mods::is_mod_enabled(const std::string& mod_id) {
+     std::lock_guard lock { mod_context_mutex };
+     return mod_context->is_mod_enabled(mod_id);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ bool recomp::mods::is_mod_auto_enabled(const std::string& mod_id) {
+     std::lock_guard lock{ mod_context_mutex };
+     return mod_context->is_mod_auto_enabled(mod_id);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ bool recomp::mods::is_mod_deprecated(const std::string& mod_id, const recomp::Version& mod_version) {
+     std::lock_guard lock{ mod_context_mutex };
+     return mod_context->is_mod_deprecated(mod_id, mod_version);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ recomp::mods::DeprecationStatus recomp::mods::get_mod_deprecation_status(const std::string& mod_id) {
+     std::lock_guard lock{ mod_context_mutex };
+     return mod_context->get_mod_deprecation_status(mod_id);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ recomp::Version recomp::mods::get_mod_deprecation_version(const std::string& mod_id) {
+     std::lock_guard lock{ mod_context_mutex };
+     return mod_context->get_mod_deprecation_version(mod_id);
+ }
++#endif
+ 
+ std::string recomp::mods::deprecation_status_to_message(DeprecationStatus deprecation_status) {
+     switch (deprecation_status) {
+@@ -603,100 +698,145 @@
+     }
+ }
+ 
++#ifndef RECOMP_NO_MODS
+ const recomp::config::ConfigSchema &recomp::mods::get_mod_config_schema(const std::string &mod_id) {
+     std::lock_guard lock{ mod_context_mutex };
+     return mod_context->get_mod_config_schema(mod_id);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ recomp::config::Config *recomp::mods::get_mod_config(const std::string &mod_id) {
+     std::lock_guard lock{ mod_context_mutex };
+     return mod_context->get_mod_config(mod_id);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ const std::vector<char> &recomp::mods::get_mod_thumbnail(const std::string &mod_id) {
+     std::lock_guard lock{ mod_context_mutex };
+     return mod_context->get_mod_thumbnail(mod_id);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ void recomp::mods::set_mod_config_value(size_t mod_index, const std::string &option_id, const recomp::config::ConfigValueVariant &value) {
+     std::lock_guard lock{ mod_context_mutex };
+     return mod_context->set_mod_config_value(mod_index, option_id, value);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ void recomp::mods::set_mod_config_value(const std::string &mod_id, const std::string &option_id, const recomp::config::ConfigValueVariant &value) {
+     std::lock_guard lock{ mod_context_mutex };
+     return mod_context->set_mod_config_value(mod_id, option_id, value);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ recomp::config::ConfigValueVariant recomp::mods::get_mod_config_value(size_t mod_index, const std::string &option_id) {
+     std::lock_guard lock{ mod_context_mutex };
+     return mod_context->get_mod_config_value(mod_index, option_id);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ recomp::config::ConfigValueVariant recomp::mods::get_mod_config_value(const std::string &mod_id, const std::string &option_id) {
+     std::lock_guard lock{ mod_context_mutex };
+     return mod_context->get_mod_config_value(mod_id, option_id);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ std::string recomp::mods::get_latest_game_mode_id() {
+     std::lock_guard lock{ mod_context_mutex };
+     return mod_context->get_latest_game_mode_id();
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ void recomp::mods::set_latest_game_mode_id(const std::string& game_mode_id) {
+     std::lock_guard lock{ mod_context_mutex };
+     mod_context->set_latest_game_mode_id(game_mode_id);
+ }
++#endif
++
++#ifndef RECOMP_NO_MODS
++void recomp::mods::set_session_excluded_mods(const std::unordered_set<std::string>& mod_ids) {
++    std::lock_guard lock{ mod_context_mutex };
++    mod_context->set_session_excluded_mods(mod_ids);
++}
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ std::string recomp::mods::get_mod_id_from_filename(const std::filesystem::path& mod_filename) {
+     std::lock_guard lock { mod_context_mutex };
+     return mod_context->get_mod_id_from_filename(mod_filename);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ std::filesystem::path recomp::mods::get_mod_filename(const std::string& mod_id) {
+     std::lock_guard lock { mod_context_mutex };
+     return mod_context->get_mod_filename(mod_id);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ size_t recomp::mods::get_mod_order_index(const std::string& mod_id) {
+     std::lock_guard lock { mod_context_mutex };
+     return mod_context->get_mod_order_index(mod_id);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ size_t recomp::mods::get_mod_order_index(size_t mod_index) {
+     std::lock_guard lock { mod_context_mutex };
+     return mod_context->get_mod_order_index(mod_index);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ std::optional<recomp::mods::ModDetails> recomp::mods::get_details_for_mod(const std::string& mod_id) {
+     std::lock_guard lock { mod_context_mutex };
+     return mod_context->get_details_for_mod(mod_id);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ std::vector<recomp::mods::ModDetails> recomp::mods::get_all_mod_details(const std::string& mod_game_id) {
+     std::lock_guard lock { mod_context_mutex };
+     return mod_context->get_all_mod_details(mod_game_id);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ size_t recomp::mods::game_mode_count(const std::string& mod_game_id, bool include_disabled) {
+     std::lock_guard lock { mod_context_mutex };
+     return mod_context->game_mode_count(mod_game_id, include_disabled);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ recomp::Version recomp::mods::get_mod_version(size_t mod_index) {
+     std::lock_guard lock { mod_context_mutex };
+     return mod_context->get_mod_version(mod_index);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ std::string recomp::mods::get_mod_id(size_t mod_index) {
+     std::lock_guard lock { mod_context_mutex };
+     return mod_context->get_mod_id(mod_index);
+ }
++#endif
+ 
++#ifndef RECOMP_NO_MODS
+ void recomp::mods::set_mod_index(const std::string &mod_game_id, const std::string &mod_id, size_t index) {
+     std::lock_guard lock{ mod_context_mutex };
+     return mod_context->set_mod_index(mod_game_id, mod_id, index);
+ }
++#endif
+ 
+ bool wait_for_game_started(uint8_t* rdram, recomp_context* context) {
+     game_status.wait(GameStatus::None);
+@@ -718,6 +858,7 @@
+                 }
+ 
+                 uint32_t mod_ram_used = 0;
++#ifndef RECOMP_NO_MODS
+                 if (!game_entry.mod_game_id.empty()) {
+                     std::vector<recomp::mods::ModLoadErrorDetails> mod_load_errors;
+                     {
+@@ -748,6 +889,9 @@
+                     }
+                 }
+ 
++#endif
++                // On the 3DS the mods' sections start where the heap would
++                // (addresses.hpp), not in a region past 16 MB it cannot afford.
+                 recomp::init_heap(rdram, recomp::mod_rdram_start + mod_ram_used);
+ 
+                 save_type = game_entry.save_type;
+@@ -773,6 +917,14 @@
+     return save_type;
+ }
+ 
++void recomp::set_save_writes_enabled(bool enabled) {
++    save_writes_are_enabled.store(enabled, std::memory_order_relaxed);
++}
++
++bool recomp::save_writes_enabled() {
++    return save_writes_are_enabled.load(std::memory_order_relaxed);
++}
++
+ bool recomp::eeprom_allowed() {
+     return
+         save_type == SaveType::Eep4k || 
+@@ -946,6 +1098,22 @@
+             VirtualFree(rdram, 0, MEM_RELEASE);
+         }
+     }
++#elif defined(__3DS__)
++    // No virtual memory tricks on the 3DS: one zero-filled block the size of
++    // the (reduced) RDRAM region. Wild accesses corrupt instead of faulting.
++    // Page-aligned, because malloc only guarantees 8 bytes and the recomp heap
++    // (o1heap) needs its arena, an offset into RDRAM, aligned to 16. A page
++    // below it holds the preemption flag's copy (ultramodern.hpp), on a cache
++    // line of its own.
++    static_assert(allocation_size >= mem_size, "the 3DS commits the whole RDRAM region (and the KUSEG window)");
++    static_assert(allocation_size % 0x1000 == 0, "aligned_alloc needs a multiple of the alignment");
++    uint8_t* rdram_block = reinterpret_cast<uint8_t*>(std::aligned_alloc(0x1000, allocation_size + 0x1000));
++    alloc_failed = (rdram_block == nullptr);
++    rdram = alloc_failed ? nullptr : rdram_block + 0x1000;
++    if (!alloc_failed) {
++        std::memset(rdram_block, 0, allocation_size + 0x1000);
++        ultramodern::ultramodern_preempt_flag = reinterpret_cast<uint32_t*>(rdram - ULTRAMODERN_PREEMPT_FLAG_OFFSET);
++    }
+ #else
+     rdram = (uint8_t*)mmap(NULL, allocation_size, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+     alloc_failed = rdram == reinterpret_cast<uint8_t*>(MAP_FAILED);
+@@ -967,7 +1135,7 @@
+     recomp::mods::register_config_exports();
+     recomp::mods::register_hook_exports();
+ 
+-    std::thread game_thread{[](ultramodern::renderer::WindowHandle window_handle, uint8_t* rdram) {
++    ultramodern::HostThread game_thread{ultramodern::HostThreadKind::GameStart, [window_handle, rdram]() {
+         debug_printf("[Recomp] Starting\n");
+ 
+         ultramodern::set_native_thread_name("Game Start Thread");
+@@ -978,7 +1146,7 @@
+ 
+         // Loop until the game starts.
+         while (!wait_for_game_started(rdram, &context)) {}
+-    }, window_handle, rdram};
++    }};
+ 
+     parse_cli(cfg.argc, cfg.argv);
+ 
+@@ -1001,6 +1169,10 @@
+ #ifdef _WIN32
+     // VirtualFree returns zero on failure.
+     free_failed = (VirtualFree(rdram, 0, MEM_RELEASE) == 0);
++#elif defined(__3DS__)
++    ultramodern::ultramodern_preempt_flag = &ultramodern::ultramodern_preempt_pending;
++    std::free(rdram - 0x1000);
++    free_failed = false;
+ #else
+     // munmap returns -1 on failure.
+     free_failed = (munmap(rdram, allocation_size) == -1);
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/src/sp.cpp b/librecomp/src/sp.cpp
+--- a/librecomp/src/sp.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/src/sp.cpp	2026-11-30 16:29:57.123130788 -0400
+@@ -2,14 +2,20 @@
+ #include <fstream>
+ #include <ultramodern/ultramodern.hpp>
+ #include "recomp.h"
++// mm_prof_tag: nome da chamada de libultra no game-profile do rt64-3ds (Mischief Makers 3DS, scripts/patch_prof_host.py)
++extern const char* volatile recomp3ds_trace_func;
++namespace { struct MmProfTag { const char* prev; explicit MmProfTag(const char* n) : prev(recomp3ds_trace_func) { recomp3ds_trace_func = n; }
++    ~MmProfTag() { recomp3ds_trace_func = prev; } }; }
+ 
+ extern "C" void osSpTaskLoad_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osSpTaskLoad"};
+     // Nothing to do here
+ }
+ 
+ bool dump_frame = false;
+ 
+ extern "C" void osSpTaskStartGo_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osSpTaskStartGo"};
+     //printf("[sp] osSpTaskStartGo(0x%08X)\n", (uint32_t)ctx->r4);
+     OSTask* task = TO_PTR(OSTask, ctx->r4);
+     if (task->t.type == M_GFXTASK) {
+@@ -37,14 +43,17 @@
+ }
+ 
+ extern "C" void osSpTaskYield_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osSpTaskYield"};
+     // Ignore yield requests (acts as if the task completed before it received the yield request)
+ }
+ 
+ extern "C" void osSpTaskYielded_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osSpTaskYielded"};
+     // Task yield requests are ignored, so always return 0 as tasks will never be yielded
+     ctx->r2 = 0;
+ }
+ 
+ extern "C" void __osSpSetPc_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:__osSpSetPc"};
+     assert(false);
+ }
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/src/ultra_translation.cpp b/librecomp/src/ultra_translation.cpp
+--- a/librecomp/src/ultra_translation.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/src/ultra_translation.cpp	2026-11-30 16:49:42.870189219 -0400
+@@ -1,136 +1,181 @@
++#include <cstdio>
+ #include <memory>
+ #include <ultramodern/ultra64.h>
+ #include <ultramodern/ultramodern.hpp>
+ #include "recomp.h"
++// mm_prof_tag: nome da chamada de libultra no game-profile do rt64-3ds (Mischief Makers 3DS, scripts/patch_prof_host.py)
++extern const char* volatile recomp3ds_trace_func;
++namespace { struct MmProfTag { const char* prev; explicit MmProfTag(const char* n) : prev(recomp3ds_trace_func) { recomp3ds_trace_func = n; }
++    ~MmProfTag() { recomp3ds_trace_func = prev; } }; }
+ 
+ extern "C" void osInitialize_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osInitialize"};
+     osInitialize();
+ }
+ 
+ extern "C" void __osInitialize_common_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:__osInitialize_common"};
+     osInitialize();
+ }
+ 
+ extern "C" void osCreateThread_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osCreateThread"};
+     osCreateThread(rdram, (int32_t)ctx->r4, (OSId)ctx->r5, (int32_t)ctx->r6, (int32_t)ctx->r7,
+         (int32_t)MEM_W(0x10, ctx->r29), (OSPri)MEM_W(0x14, ctx->r29));
+ }
+ 
+ extern "C" void osStartThread_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osStartThread"};
+     osStartThread(rdram, (int32_t)ctx->r4);
+ }
+ 
+ extern "C" void osStopThread_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osStopThread"};
+     osStopThread(rdram, (int32_t)ctx->r4);
+ }
+ 
+ extern "C" void osDestroyThread_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osDestroyThread"};
+     osDestroyThread(rdram, (int32_t)ctx->r4);
+ }
+ 
+ extern "C" void osYieldThread_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osYieldThread"};
+     assert(false);
+     // osYieldThread(rdram);
+ }
+ 
+ extern "C" void osSetThreadPri_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osSetThreadPri"};
+     osSetThreadPri(rdram, (int32_t)ctx->r4, (OSPri)ctx->r5);
+ }
+ 
+ extern "C" void osGetThreadPri_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osGetThreadPri"};
+     ctx->r2 = osGetThreadPri(rdram, (int32_t)ctx->r4);
+ }
+ 
+ extern "C" void osGetThreadId_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osGetThreadId"};
+     ctx->r2 = osGetThreadId(rdram, (int32_t)ctx->r4);
+ }
+ 
+ extern "C" void osCreateMesgQueue_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osCreateMesgQueue"};
+     osCreateMesgQueue(rdram, (int32_t)ctx->r4, (int32_t)ctx->r5, (s32)ctx->r6);
+ }
+ 
+ extern "C" void osRecvMesg_recomp(uint8_t* rdram, recomp_context* ctx) {
++    // mm_recv_name: um nome fixo por fila (ate 32 filas), "recv:<endereco>"
++    static char mm_names[32][16]; static uint32_t mm_addrs[32]; static int mm_n = 0;
++    const char* mm_recv_name = "host:osRecvMesg";
++    { const uint32_t a = (uint32_t)ctx->r4; int i = 0;
++      for (; i < mm_n && mm_addrs[i] != a; i++) {}
++      if (i == mm_n && mm_n < 32) { mm_addrs[i] = a; snprintf(mm_names[i], 16, "recv:%08lX", (unsigned long)a); mm_n++; }
++      if (i < mm_n) mm_recv_name = mm_names[i]; }
++    MmProfTag mm_prof_tag_{mm_recv_name};
+     ctx->r2 = osRecvMesg(rdram, (int32_t)ctx->r4, (int32_t)ctx->r5, (s32)ctx->r6);
+ }
+ 
+ extern "C" void osSendMesg_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osSendMesg"};
+     ctx->r2 = osSendMesg(rdram, (int32_t)ctx->r4, (OSMesg)ctx->r5, (s32)ctx->r6);
+ }
+ 
+ extern "C" void osJamMesg_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osJamMesg"};
+     ctx->r2 = osJamMesg(rdram, (int32_t)ctx->r4, (OSMesg)ctx->r5, (s32)ctx->r6);
+ }
+ 
+ extern "C" void osSetEventMesg_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osSetEventMesg"};
+     osSetEventMesg(rdram, (OSEvent)ctx->r4, (int32_t)ctx->r5, (OSMesg)ctx->r6);
+ }
+ 
+ extern "C" void osViSetEvent_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osViSetEvent"};
+     osViSetEvent(rdram, (int32_t)ctx->r4, (OSMesg)ctx->r5, (u32)ctx->r6);
+ }
+ 
+ extern "C" void osGetCount_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osGetCount"};
+     ctx->r2 = osGetCount();
+ }
+ 
+ extern "C" void osSetCount_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osSetCount"};
+     osSetCount(ctx->r4);
+ }
+ 
+ extern "C" void osGetTime_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osGetTime"};
+     uint64_t total_count = osGetTime();
+     ctx->r2 = (int32_t)(total_count >> 32);
+     ctx->r3 = (int32_t)(total_count >> 0);
+ }
+ 
+ extern "C" void osSetTime_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osSetTime"};
+     uint64_t t = ((uint64_t)(ctx->r4) << 32) | ((ctx->r5) & 0xFFFFFFFFu);
+     osSetTime(t);
+ }
+ 
+ extern "C" void osSetTimer_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osSetTimer"};
+     uint64_t countdown = ((uint64_t)(ctx->r6) << 32) | ((ctx->r7) & 0xFFFFFFFFu);
+     uint64_t interval = load_doubleword(rdram, ctx->r29, 0x10);
+     ctx->r2 = osSetTimer(rdram, (int32_t)ctx->r4, countdown, interval, (int32_t)MEM_W(0x18, ctx->r29), (OSMesg)MEM_W(0x1C, ctx->r29));
+ }
+ 
+ extern "C" void osStopTimer_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osStopTimer"};
+     ctx->r2 = osStopTimer(rdram, (int32_t)ctx->r4);
+ }
+ 
+ extern "C" void osVirtualToPhysical_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osVirtualToPhysical"};
+     ctx->r2 = osVirtualToPhysical((int32_t)ctx->r4);
+ }
+ 
+ extern "C" void osInvalDCache_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osInvalDCache"};
+     ;
+ }
+ 
+ extern "C" void osInvalICache_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osInvalICache"};
+     ;
+ }
+ 
+ extern "C" void osWritebackDCache_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osWritebackDCache"};
+     ;
+ }
+ 
+ extern "C" void osWritebackDCacheAll_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osWritebackDCacheAll"};
+     ;
+ }
+ 
+ extern "C" void osSetIntMask_recomp(uint8_t * rdram, recomp_context * ctx) {
+-    ;
++    MmProfTag mm_prof_tag_{"host:osSetIntMask"};
++    // Kept per thread so that recompiled code is not preempted inside a
++    // critical section (ultramodern_preempt).
++    ctx->r2 = ultramodern::set_int_mask((uint32_t)ctx->r4);
+ }
+ 
+ extern "C" void __osDisableInt_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:__osDisableInt"};
+     ;
+ }
+ 
+ extern "C" void __osRestoreInt_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:__osRestoreInt"};
+     ;
+ }
+ 
+ extern "C" void __osSetFpcCsr_recomp(uint8_t * rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:__osSetFpcCsr"};
+     ctx->r2 = 0;
+ }
+ 
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/librecomp/src/vi.cpp b/librecomp/src/vi.cpp
+--- a/librecomp/src/vi.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/librecomp/src/vi.cpp	2026-11-30 16:29:57.122534287 -0400
+@@ -1,44 +1,58 @@
+ #include <ultramodern/ultramodern.hpp>
+ #include "recomp.h"
+ #include "helpers.hpp"
++// mm_prof_tag: nome da chamada de libultra no game-profile do rt64-3ds (Mischief Makers 3DS, scripts/patch_prof_host.py)
++extern const char* volatile recomp3ds_trace_func;
++namespace { struct MmProfTag { const char* prev; explicit MmProfTag(const char* n) : prev(recomp3ds_trace_func) { recomp3ds_trace_func = n; }
++    ~MmProfTag() { recomp3ds_trace_func = prev; } }; }
+ 
+ extern "C" void osViSetYScale_recomp(uint8_t* rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osViSetYScale"};
+     osViSetYScale(ctx->f12.fl);
+ }
+ 
+ extern "C" void osViSetXScale_recomp(uint8_t* rdram, recomp_context * ctx) {
++    MmProfTag mm_prof_tag_{"host:osViSetXScale"};
+     osViSetXScale(ctx->f12.fl);
+ }
+ 
+ extern "C" void osCreateViManager_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osCreateViManager"};
+     ;
+ }
+ 
+ extern "C" void osViBlack_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osViBlack"};
+     osViBlack((uint32_t)ctx->r4);
+ }
+ 
+ extern "C" void osViRepeatLine_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osViRepeatLine"};
+     osViRepeatLine(_arg<0, u8>(rdram, ctx));
+ }
+ 
+ extern "C" void osViSetSpecialFeatures_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osViSetSpecialFeatures"};
+     osViSetSpecialFeatures((uint32_t)ctx->r4);
+ }
+ 
+ extern "C" void osViGetCurrentFramebuffer_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osViGetCurrentFramebuffer"};
+     ctx->r2 = (gpr)(int32_t)osViGetCurrentFramebuffer();
+ }
+ 
+ extern "C" void osViGetNextFramebuffer_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osViGetNextFramebuffer"};
+     ctx->r2 = (gpr)(int32_t)osViGetNextFramebuffer();
+ }
+ 
+ extern "C" void osViSwapBuffer_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osViSwapBuffer"};
+     osViSwapBuffer(rdram, (int32_t)ctx->r4);
+ }
+ 
+ extern "C" void osViSetMode_recomp(uint8_t* rdram, recomp_context* ctx) {
++    MmProfTag mm_prof_tag_{"host:osViSetMode"};
+     osViSetMode(rdram, (int32_t)ctx->r4);
+ }
+ 
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/thirdparty/concurrentqueue/lightweightsemaphore.h b/thirdparty/concurrentqueue/lightweightsemaphore.h
+--- a/thirdparty/concurrentqueue/lightweightsemaphore.h	2026-08-30 18:34:39.000000000 -0400
++++ b/thirdparty/concurrentqueue/lightweightsemaphore.h	2026-11-23 10:03:25.212286514 -0400
+@@ -24,6 +24,16 @@
+ }
+ #elif defined(__MACH__)
+ #include <mach/mach.h>
++#elif defined(__3DS__)
++// libctru's individual headers carry no extern "C" guard; only 3ds.h does.
++extern "C" {
++#include <3ds/types.h>
++#include <3ds/result.h>
++#include <3ds/svc.h>
++#include <3ds/synchronization.h>
++#include <3ds/os.h>
++}
++#include <cassert>
+ #elif defined(__unix__)
+ #include <semaphore.h>
+ 
+@@ -253,6 +263,113 @@
+ 		}
+ 	}
+ };
++#elif defined(__3DS__)
++//---------------------------------------------------------
++// Semaphore (Nintendo 3DS, address arbiter)
++//---------------------------------------------------------
++// Not a kernel semaphore: the kernel lets an application own only eight of
++// those (resource limit type 5), and the runtime creates more than that. This
++// is libctru's LightSemaphore with a timed acquire added; every instance
++// shares the process's single address arbiter, so there is no limit.
++class Semaphore
++{
++private:
++	s32 m_count;
++	u16 m_waiters;
++
++	Semaphore(const Semaphore& other) = delete;
++	Semaphore& operator=(const Semaphore& other) = delete;
++
++	bool acquire(s64 timeout_ns)	// < 0 waits forever
++	{
++		// The deadline is tracked here rather than trusting the arbiter's
++		// result: hardware reports a timeout as an error, Azahar as success.
++		const u64 deadline = timeout_ns < 0 ? 0 : svcGetSystemTick() + (u64)timeout_ns * SYSCLOCK_ARM11 / 1000000000ull;
++		s32 old;
++		do
++		{
++			for (;;)
++			{
++				old = __ldrex(&m_count);
++				if (old >= 1)
++					break;
++				__clrex();
++
++				s64 remaining_ns = -1;
++				if (timeout_ns >= 0)
++				{
++					u64 now = svcGetSystemTick();
++					if (now >= deadline)
++						return try_wait();
++					remaining_ns = (s64)((deadline - now) * 1000000000ull / SYSCLOCK_ARM11);
++					if (remaining_ns <= 0)
++						return try_wait();
++				}
++
++				u16 w;
++				do w = __ldrexh(&m_waiters); while (__strexh(&m_waiters, w + 1));
++				// The MPCore reorders this store past the kernel's read of the
++				// count without a barrier (a lost wake-up on hardware).
++				__dmb();
++				Result rc = remaining_ns < 0
++					? syncArbitrateAddress(&m_count, ARBITRATION_WAIT_IF_LESS_THAN, 1)
++					: syncArbitrateAddressWithTimeout(&m_count, ARBITRATION_WAIT_IF_LESS_THAN_TIMEOUT, 1, remaining_ns);
++				do w = __ldrexh(&m_waiters); while (__strexh(&m_waiters, w - 1));
++				if (R_FAILED(rc) && remaining_ns >= 0)	// timed out (hardware)
++					return try_wait();
++			}
++		} while (__strex(&m_count, old - 1));
++		return true;
++	}
++
++public:
++	Semaphore(int initialCount = 0) : m_count(initialCount), m_waiters(0)
++	{
++		assert(initialCount >= 0);
++	}
++
++	bool wait()
++	{
++		return acquire(-1);
++	}
++
++	bool try_wait()
++	{
++		s32 old;
++		do
++		{
++			old = __ldrex(&m_count);
++			if (old < 1)
++			{
++				__clrex();
++				return false;
++			}
++		} while (__strex(&m_count, old - 1));
++		return true;
++	}
++
++	bool timed_wait(std::uint64_t usecs)
++	{
++		return acquire((s64)usecs * 1000);
++	}
++
++	void signal(int count = 1)
++	{
++		s32 old;
++		do
++			old = __ldrex(&m_count);
++		while (__strex(&m_count, old + count));
++		__dmb();   // publish the count before looking for waiters
++
++		if (old <= 0 || __ldrexh(&m_waiters) > 0)
++		{
++			__clrex();
++			syncArbitrateAddress(&m_count, ARBITRATION_SIGNAL, count);
++		}
++		else
++			__clrex();
++	}
++};
+ #else
+ #error Unsupported platform! (No semaphore wrapper available)
+ #endif
+@@ -273,10 +390,25 @@
+ 	details::Semaphore m_sema;
+ 	int m_maxSpins;
+ 
++	// No spinning on the 3DS: its kernel never time-slices, so a thread that
++	// woke another on its own core (a game thread handing over to the next,
++	// all of them on one core at one priority) holds it off for every spin.
++	// The default 10000 spins cost each game-thread switch ~0.3 ms on an Old
++	// 3DS, which made the preemption check's extra switches cost Banjo 17% of
++	// its frame rate (2026-11-02).
++	int max_spins() const
++	{
++#if defined(__3DS__)
++		return 0;
++#else
++		return m_maxSpins;
++#endif
++	}
++
+ 	bool waitWithPartialSpinning(std::int64_t timeout_usecs = -1)
+ 	{
+ 		ssize_t oldCount;
+-		int spin = m_maxSpins;
++		int spin = max_spins();
+ 		while (--spin >= 0)
+ 		{
+ 			oldCount = m_count.load(std::memory_order_relaxed);
+@@ -306,6 +438,14 @@
+ 				return true;
+ 			if (oldCount < 0 && m_count.compare_exchange_strong(oldCount, oldCount + 1, std::memory_order_relaxed, std::memory_order_relaxed))
+ 				return false;
++#if defined(__3DS__)
++			// A signal() has counted us in but not released m_sema yet. Its
++			// thread may be one this thread preempted on the same core, which
++			// the 3DS (no time slicing) never resumes while this one spins:
++			// wait for the release instead.
++			if (oldCount >= 0 && m_sema.wait())
++				return true;
++#endif
+ 		}
+ 	}
+ 
+@@ -313,7 +453,7 @@
+ 	{
+ 		assert(max > 0);
+ 		ssize_t oldCount;
+-		int spin = m_maxSpins;
++		int spin = max_spins();
+ 		while (--spin >= 0)
+ 		{
+ 			oldCount = m_count.load(std::memory_order_relaxed);
+@@ -337,6 +477,10 @@
+ 						break;
+ 					if (oldCount < 0 && m_count.compare_exchange_strong(oldCount, oldCount + 1, std::memory_order_relaxed, std::memory_order_relaxed))
+ 						return 0;
++#if defined(__3DS__)
++					if (oldCount >= 0 && m_sema.wait())	// as in waitWithPartialSpinning
++						break;
++#endif
+ 				}
+ 			}
+ 		}
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/ultramodern/CMakeLists.txt b/ultramodern/CMakeLists.txt
+--- a/ultramodern/CMakeLists.txt	2026-08-30 18:34:39.000000000 -0400
++++ b/ultramodern/CMakeLists.txt	2026-11-23 10:03:25.081784162 -0400
+@@ -10,6 +10,7 @@
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/error_handling.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/events.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/extensions.cpp"
++    "${CMAKE_CURRENT_SOURCE_DIR}/src/host_thread.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/input.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/mesgqueue.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/misc_ultra.cpp"
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/ultramodern/include/ultramodern/host_thread.hpp b/ultramodern/include/ultramodern/host_thread.hpp
+--- a/ultramodern/include/ultramodern/host_thread.hpp	1969-12-31 20:00:00.000000000 -0400
++++ b/ultramodern/include/ultramodern/host_thread.hpp	2026-11-23 10:03:25.081784162 -0400
+@@ -0,0 +1,65 @@
++#ifndef __ULTRAMODERN_HOST_THREAD_HPP__
++#define __ULTRAMODERN_HOST_THREAD_HPP__
++
++#include <cstddef>
++#include <functional>
++
++#ifdef __3DS__
++extern "C" {
++#include <3ds/types.h>
++#include <3ds/thread.h>
++}
++#else
++#include <thread>
++#endif
++
++// The host threads ultramodern and librecomp create, behind one type so a
++// platform without std::thread attributes (the 3DS: libctru threads need an
++// explicit stack size, priority and core) can size and place each kind.
++// Everywhere else it is a thin wrapper over std::thread.
++namespace ultramodern {
++    enum class HostThreadKind {
++        GameStart,  // runs preinit and the game's entrypoint
++        Game,       // one per osCreateThread
++        Gfx,        // renderer context + display lists
++        SpTask,     // non-graphics RSP tasks (audio)
++        Vi,         // 60 Hz pacing
++        Timer,
++        Cleaner,    // joins finished game threads
++        Saving,
++    };
++
++    struct HostThreadSpec {
++        size_t stack_size;
++        int priority;   // platform units (3DS: 0x18 high .. 0x3F low)
++        int core;       // platform units (3DS: 0, 1, 2, 3, -1 all, -2 default)
++    };
++
++    using host_thread_spec_callback_t = HostThreadSpec (*)(HostThreadKind kind);
++    // Optional: a platform layer can size and place the threads. Unused on std::thread platforms.
++    void set_host_thread_spec_callback(host_thread_spec_callback_t callback);
++    HostThreadSpec get_host_thread_spec(HostThreadKind kind);
++
++    class HostThread {
++    public:
++        HostThread() = default;
++        HostThread(HostThreadKind kind, std::function<void()> func);
++        HostThread(const HostThread&) = delete;
++        HostThread& operator=(const HostThread&) = delete;
++        HostThread(HostThread&& other) noexcept;
++        HostThread& operator=(HostThread&& other) noexcept;
++        ~HostThread();
++
++        bool joinable() const;
++        void join();
++        void detach();
++    private:
++#ifdef __3DS__
++        Thread thread_ = nullptr;
++#else
++        std::thread thread_;
++#endif
++    };
++}
++
++#endif
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/ultramodern/include/ultramodern/renderer_context.hpp b/ultramodern/include/ultramodern/renderer_context.hpp
+--- a/ultramodern/include/ultramodern/renderer_context.hpp	2026-08-30 18:34:39.000000000 -0400
++++ b/ultramodern/include/ultramodern/renderer_context.hpp	2026-11-23 10:03:25.162477803 -0400
+@@ -62,6 +62,13 @@
+             void* view;
+             auto operator<=>(const WindowHandle&) const = default;
+         };
++#elif defined(__3DS__)
++        // No windows on a 3DS; the renderer owns the screens. Kept as a struct so
++        // the value-compare in recomp::start ("was a handle provided?") still works.
++        struct WindowHandle {
++            int unused = 0;
++            auto operator<=>(const WindowHandle&) const = default;
++        };
+ #endif
+ 
+         enum class SetupResult {
+@@ -117,6 +124,21 @@
+         std::unique_ptr<RendererContext> create_render_context(uint8_t* rdram, WindowHandle window_handle, bool developer_mode);
+ 
+         std::string get_graphics_api_name(GraphicsApi api);
++
++        /**
++         * Reports the display list in RendererContext::send_dl drawn now: the game hears the RDP's completion
++         * before send_dl returns, and the graphics thread does not report it again. For a renderer that has read
++         * all it needs from RDRAM and still has a while to go (waiting for the screen), so the game is not held
++         * back by that wait. Graphics thread only.
++         */
++        void report_list_drawn();
++
++        /**
++         * How long the display list in RendererContext::send_dl waited for the graphics thread, in microseconds: from
++         * the game submitting it to the renderer taking it (it was queued while the renderer was busy with the one
++         * before). Graphics thread only.
++         */
++        uint32_t list_wait_us();
+     }
+ }
+ 
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/ultramodern/include/ultramodern/ultra64.h b/ultramodern/include/ultramodern/ultra64.h
+--- a/ultramodern/include/ultramodern/ultra64.h	2026-08-30 18:34:39.000000000 -0400
++++ b/ultramodern/include/ultramodern/ultra64.h	2026-11-23 10:23:11.719868700 -0400
+@@ -39,7 +39,15 @@
+ #  define RDRAM_ARG1 uint8_t *rdram
+ #  define PASS_RDRAM rdram, 
+ #  define PASS_RDRAM1 rdram
++#  if defined(RECOMP_KUSEG_WINDOW)
++static inline uint32_t ultramodern_rdram_offset(uint64_t v) {
++    uint32_t a = (uint32_t)v;
++    return (a & 0x80000000u) ? a - 0x80000000u : 0x01000000u + (a & 0x00FFFFFFu);  // = recomp.h RECOMP_KUSEG_WINDOW_*
++}
++#  define TO_PTR(type, var) ((type*)(&rdram[ultramodern_rdram_offset((uint64_t)(var))]))
++#  else
+ #  define TO_PTR(type, var) ((type*)(&rdram[(uint64_t)var - 0xFFFFFFFF80000000]))
++#  endif
+ #  define GET_MEMBER(type, addr, member) (addr + (intptr_t)&(((type*)nullptr)->member))
+ #  ifdef __cplusplus
+ #    define NULLPTR (PTR(void))0
+@@ -291,6 +299,11 @@
+ PTR(void) osViGetCurrentFramebuffer();
+ u32 osGetCount();
+ void osSetCount(u32 count);
++#ifdef __3DS__
++// libctru has its own osGetTime (milliseconds since 2000); the N64 one keeps
++// its declared name for the generated code but links under another symbol.
++#define osGetTime ultramodern_osGetTime
++#endif
+ OSTime osGetTime();
+ void osSetTime(OSTime t);
+ int osSetTimer(RDRAM_ARG PTR(OSTimer) timer, OSTime countdown, OSTime interval, PTR(OSMesgQueue) mq, OSMesg msg);
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/ultramodern/include/ultramodern/ultramodern.hpp b/ultramodern/include/ultramodern/ultramodern.hpp
+--- a/ultramodern/include/ultramodern/ultramodern.hpp	2026-08-30 18:34:39.000000000 -0400
++++ b/ultramodern/include/ultramodern/ultramodern.hpp	2026-11-30 09:44:30.903240025 -0400
+@@ -2,6 +2,7 @@
+ #define __ultramodern_HPP__
+ 
+ #include <thread>
++#include "ultramodern/host_thread.hpp"
+ #include <cassert>
+ #include <stdexcept>
+ #include <span>
+@@ -22,9 +23,13 @@
+ #include "ultramodern/threads.hpp"
+ 
+ struct UltraThreadContext {
+-    std::thread host_thread;
++    ultramodern::HostThread host_thread;
+     moodycamel::LightweightSemaphore running;
+     moodycamel::LightweightSemaphore initialized;
++    // CPU accounting (ultramodern::get_thread_loads): the thread's slot and
++    // the host tick at which it last started running (0: not running).
++    int32_t load_slot = -1;
++    uint32_t load_since = 0;
+ };
+ 
+ namespace ultramodern {
+@@ -85,6 +90,81 @@
+ void cleanup_thread(UltraThreadContext* thread_context);
+ struct thread_terminated : std::exception {};
+ 
++// Asynchronous audio tasks, for a host whose audio microcode takes a large
++// part of a frame (an interpreter on a slow CPU). An SDK-style audio manager
++// builds its next task only after the previous one's completion message, and
++// the game's scheduler starts tasks only at a retrace: a task that takes
++// much of a retrace interval makes the manager miss every other retrace and
++// produce half the samples. With this on, an audio task's completion is
++// reported as soon as the task thread takes it; the buffers the game then
++// hands to osAiSetNextBuffer are passed on to the host when the tasks
++// submitted by then have really run, osAiGetLength counts them as queued
++// meanwhile, and osAiSetNextBuffer holds the game while two tasks are still
++// outstanding (their command lists and output buffers are about to be
++// reused). Only for a game that takes every task's output through
++// osAiSetNextBuffer and nowhere else.
++void set_async_audio_tasks(bool on);
++    void set_gfx_sp_complete(bool on);   // false: gfx tasks send no SP (Mischief Makers)
++bool async_audio_tasks();
++uint32_t audio_tasks_submitted();
++uint32_t audio_tasks_completed();
++// The task thread, after each audio task: hands over the buffers waiting on it.
++void flush_audio_buffers(RDRAM_ARG uint32_t completed);
++// Bytes in buffers handed to osAiSetNextBuffer whose tasks have yet to run.
++// A host that turns asynchronous audio tasks on must count them as queued in
++// its get_frames_remaining, before any margin it subtracts there: a margin
++// taken from the device's queue alone, clamped at zero, with these added on
++// top, reports a full frame too much whenever the device holds less than the
++// margin, and the game's audio manager then stays at its smallest frame and
++// lets the device run dry (crackling with no underrun on record).
++uint32_t pending_audio_bytes();
++
++// Preemption for recompiled code. The runtime delivers external events (a VI
++// retrace, a task's completion, a timer) to game threads only when the running
++// game thread sends or receives a message, or when the game is idle; a thread
++// that computes for long between messages holds every higher-priority thread
++// back by that long, where the console's interrupts would have switched at
++// once. Host threads raise `ultramodern_preempt_pending` whenever they queue
++// such an event; recompiled code that tests it at function entry (a plain
++// load) and calls ultramodern_preempt delivers the events there and switches
++// to a woken higher-priority thread, as the interrupt would have.
++extern "C" uint32_t ultramodern_preempt_pending;
++extern "C" void ultramodern_preempt(uint8_t* rdram);
++// The flag's copy that recompiled code can read from the rdram pointer it
++// already holds, with no address to load first (the global's comes from the
++// function's literal pool): raised and cleared with
++// ultramodern_preempt_pending. A host that
++// keeps a cache line below RDRAM for it points this at
++// rdram - ULTRAMODERN_PREEMPT_FLAG_OFFSET (librecomp does on the 3DS);
++// otherwise it is the global itself.
++extern "C" uint32_t* ultramodern_preempt_flag;
++#define ULTRAMODERN_PREEMPT_FLAG_OFFSET 32
++// A host's say over the preemption, asked on the host thread each time it
++// queues an external event: false leaves the flag down, and the event waits
++// for the game's next message or idle wait as it would without preemption
++// (rt64-3ds preempts only while the game's audio is running short). With no
++// gate every event preempts. Set before the game's threads start.
++using preempt_gate_t = bool();
++void set_preempt_gate(preempt_gate_t* gate);
++// The game's interrupt mask (osSetIntMask), per thread: with every interrupt
++// masked (OS_IM_NONE) the thread is in a critical section and is not
++// preempted. Returns the previous mask.
++uint32_t set_int_mask(uint32_t mask);
++
++// CPU accounting per game thread: the host ticks each thread has run for and
++// the times it was woken, for a host's statistics (which of the game's
++// threads the CPU goes to). Both counters wrap at 32 bits: a reader keeps its
++// previous reading and subtracts.
++struct ThreadLoad {
++    PTR(OSThread) thread;
++    uint32_t ticks;
++    uint32_t wakeups;
++};
++// Copies the known threads' totals into `out` (up to `max`); returns how many.
++size_t get_thread_loads(ThreadLoad* out, size_t max);
++// ThreadLoad::ticks per second.
++uint32_t thread_load_tick_rate();
++
+ enum class ThreadPriority {
+     Low,
+     Normal,
+@@ -174,7 +254,11 @@
+ 
+ #define MIN(a, b) ((a) < (b) ? (a) : (b))
+ 
++#ifdef ULTRAMODERN_TRACE  // [Proton] Turok 2 3DS: rastreio do escalonador no stderr
++#include <cstdio>
++#define debug_printf(...) fprintf(stderr, __VA_ARGS__)
++#else
+ #define debug_printf(...)
+-//#define debug_printf(...) printf(__VA_ARGS__);
++#endif
+ 
+ #endif
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/ultramodern/src/audio.cpp b/ultramodern/src/audio.cpp
+--- a/ultramodern/src/audio.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/ultramodern/src/audio.cpp	2026-11-23 10:03:25.160020093 -0400
+@@ -1,6 +1,11 @@
+ #include "ultramodern/ultra64.h"
+ #include "ultramodern/ultramodern.hpp"
+ #include <cassert>
++#include <atomic>
++#include <chrono>
++#include <deque>
++#include <mutex>
++#include <thread>
+ 
+ static uint32_t sample_rate = 48000;
+ 
+@@ -22,17 +27,70 @@
+     sample_rate = freq;
+ }
+ 
++// Asynchronous audio tasks (ultramodern.hpp): buffers the game handed over
++// before the tasks that fill them had run, each with the count of tasks that
++// must complete first. The host's queue_samples is called under the lock, from
++// the game's thread or the task thread.
++namespace {
++struct PendingBuffer {
++    PTR(int16_t) data;
++    uint32_t byte_count;
++    uint32_t needs;
++};
++std::mutex pending_mutex;
++std::deque<PendingBuffer> pending_buffers;
++std::atomic_uint32_t pending_bytes = 0;
++
++void queue_now(RDRAM_ARG PTR(int16_t) audio_data_, uint32_t byte_count) {
++    uint32_t sample_count = byte_count / sizeof(int16_t);
++    if (sample_count > 0 && audio_callbacks.queue_samples) {
++        audio_callbacks.queue_samples(TO_PTR(int16_t, audio_data_), sample_count);
++    }
++}
++}
++
++uint32_t ultramodern::pending_audio_bytes() {
++    return pending_bytes;
++}
++
++void ultramodern::flush_audio_buffers(RDRAM_ARG uint32_t completed) {
++    std::lock_guard lock{ pending_mutex };
++    // Wrapping counters: a buffer is due when `completed` has reached its count.
++    while (!pending_buffers.empty() && (int32_t)(completed - pending_buffers.front().needs) >= 0) {
++        const PendingBuffer buf = pending_buffers.front();
++        pending_buffers.pop_front();
++        // Out of the pending count first: a length read meanwhile from the
++        // game's thread then misses this buffer for a moment (the game makes
++        // one frame a little larger) rather than counting it twice (smaller,
++        // and the device can run short).
++        pending_bytes -= buf.byte_count;
++        queue_now(PASS_RDRAM buf.data, buf.byte_count);
++    }
++}
++
+ void ultramodern::queue_audio_buffer(RDRAM_ARG PTR(int16_t) audio_data_, uint32_t byte_count) {
+     // Ensure that the byte count is an integer multiple of samples.
+     assert((byte_count & 1) == 0);
+ 
+-    // Calculate the number of samples from the number of bytes.
+-    uint32_t sample_count = byte_count / sizeof(int16_t);
++    if (ultramodern::async_audio_tasks()) {
++        const uint32_t submitted = ultramodern::audio_tasks_submitted();
++        // Two tasks still to run: the game is about to build a third into
++        // the first one's command list and output buffer. Hold it here.
++        while ((int32_t)(submitted - ultramodern::audio_tasks_completed()) >= 2) {
++            std::this_thread::sleep_for(std::chrono::microseconds(200));
++        }
++        std::lock_guard lock{ pending_mutex };
++        if (ultramodern::audio_tasks_completed() != submitted || !pending_buffers.empty()) {
++            pending_buffers.push_back(PendingBuffer{ audio_data_, byte_count, submitted });
++            pending_bytes += byte_count;
++            return;
++        }
++        queue_now(PASS_RDRAM audio_data_, byte_count);
++        return;
++    }
+ 
+     // Queue the swapped audio data.
+-    if (sample_count > 0 && audio_callbacks.queue_samples) {
+-        audio_callbacks.queue_samples(TO_PTR(int16_t, audio_data_), sample_count);
+-    }
++    queue_now(PASS_RDRAM audio_data_, byte_count);
+ }
+ 
+ // For SDL2
+@@ -52,6 +110,8 @@
+     else {
+         buffered_byte_count = 100;
+     }
++    // Buffers of asynchronous audio tasks that have yet to reach the host are
++    // counted by the host itself (pending_audio_bytes), before its margin.
+     // Adjust the reported count to be some number of refreshes in the future, which helps ensure that
+     // there are enough samples even if the audio thread experiences a small amount of lag. This prevents
+     // audio popping on games that use the buffered audio byte count to determine how many samples
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/ultramodern/src/error_handling.cpp b/ultramodern/src/error_handling.cpp
+--- a/ultramodern/src/error_handling.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/ultramodern/src/error_handling.cpp	2026-11-23 10:03:25.077449244 -0400
+@@ -21,8 +21,13 @@
+ void ultramodern::error_handling::quick_exit(const char* filename, int line, const char *func, int exit_status) {
+     fprintf(stderr, "Exiting with exit status '%i'. Function %s, at file %s:%i\n", exit_status, func, filename, line);
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__)
+     std::_Exit(exit_status);
++#elif defined(__3DS__)
++    // Let the stream flush so the message reaches svcOutputDebugString, then
++    // leave through exit() so libctru's service handles are released.
++    fflush(stderr);
++    std::exit(exit_status);
+ #else
+     std::quick_exit(exit_status);
+ #endif
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/ultramodern/src/events.cpp b/ultramodern/src/events.cpp
+--- a/ultramodern/src/events.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/ultramodern/src/events.cpp	2026-11-30 09:44:30.852671687 -0400
+@@ -1,5 +1,7 @@
+ #include <thread>
+ #include <atomic>
++#include <deque>
++#include <mutex>
+ #include <chrono>
+ #include <cinttypes>
+ #include <variant>
+@@ -26,6 +28,7 @@
+ 
+ struct SpTaskAction {
+     OSTask task;
++    std::chrono::high_resolution_clock::time_point submitted;
+ };
+ 
+ struct ScreenUpdateAction {
+@@ -56,7 +59,7 @@
+ 
+ static struct {
+     struct {
+-        std::thread thread;
++        ultramodern::HostThread thread;
+         int cur_state;
+         int field;
+         ViState states[2];
+@@ -117,8 +120,8 @@
+         }
+     } vi;
+     struct {
+-        std::thread gfx_thread;
+-        std::thread task_thread;
++        ultramodern::HostThread gfx_thread;
++        ultramodern::HostThread task_thread;
+         PTR(OSMesgQueue) mq = NULLPTR;
+         OSMesg msg = (OSMesg)0;
+     } sp;
+@@ -184,6 +187,8 @@
+ 
+ void set_dummy_vi(bool odd);
+ 
++extern "C" volatile uint32_t ultramodern_dbg_counts[8];   // mesgqueue.cpp
++
+ void vi_thread_func() {
+     ultramodern::set_native_thread_name("VI Thread");
+     // This thread should be prioritized over every other thread in the application, as it's what allows
+@@ -194,6 +199,7 @@
+     int remaining_retraces = 1;
+ 
+     while (!exited) {
++        ultramodern_dbg_counts[4] = ultramodern_dbg_counts[4] + 1;
+         // Determine the next VI time (more accurate than adding 16ms each VI interrupt)
+         auto next = ultramodern::get_start() + (total_vis * 1000000us) / (60 * ultramodern::get_speed_multiplier());
+         //if (next > std::chrono::high_resolution_clock::now()) {
+@@ -263,15 +269,55 @@
+ void sp_complete() {
+     uint8_t* rdram = events_context.rdram;
+     std::lock_guard lock{ events_context.message_mutex };
++#ifdef MM_EVENT_TRACE
++    { static int n = 0; fprintf(stderr, "[ev] %s #%d -> mq %08X\n", "sp_complete", ++n, (uint32_t)events_context.sp.mq); }
++#endif
+     ultramodern::enqueue_external_message_src(events_context.sp.mq, events_context.sp.msg, false, ultramodern::EventMessageSource::Sp);
+ }
+ 
+ void dp_complete() {
+     uint8_t* rdram = events_context.rdram;
+     std::lock_guard lock{ events_context.message_mutex };
++#ifdef MM_EVENT_TRACE
++    { static int n = 0; fprintf(stderr, "[ev] %s #%d -> mq %08X\n", "dp_complete", ++n, (uint32_t)events_context.dp.mq); }
++#endif
+     ultramodern::enqueue_external_message_src(events_context.dp.mq, events_context.dp.msg, false, ultramodern::EventMessageSource::Dp);
+ }
+ 
++// The list in send_dl: whether it has been reported drawn, and how long it
++// waited for the graphics thread (graphics thread only).
++static bool list_drawn_reported = false;
++static uint32_t current_list_wait_us = 0;
++
++uint32_t ultramodern::renderer::list_wait_us() {
++    return current_list_wait_us;
++}
++
++void ultramodern::renderer::report_list_drawn() {
++    if (list_drawn_reported) {
++        return;
++    }
++    list_drawn_reported = true;
++    dp_complete();
++}
++
++// Asynchronous audio tasks (see ultramodern.hpp). The game hears that such a
++// task is done when it submits it and may reuse its OSTask at once, so the
++// task thread runs a copy taken then; the marker in its queue stands for the
++// oldest copy.
++static std::atomic_bool async_audio = false;
++static std::atomic_uint32_t audio_submitted = 0;
++static std::atomic_uint32_t audio_completed = 0;
++static std::mutex async_audio_mutex;
++static std::deque<OSTask> async_audio_copies;
++static OSTask async_audio_marker_storage;
++static OSTask* const async_audio_marker = &async_audio_marker_storage;
++
++void ultramodern::set_async_audio_tasks(bool on) { async_audio = on; }
++bool ultramodern::async_audio_tasks() { return async_audio; }
++uint32_t ultramodern::audio_tasks_submitted() { return audio_submitted; }
++uint32_t ultramodern::audio_tasks_completed() { return audio_completed; }
++
+ void task_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_ready) {
+     ultramodern::set_native_thread_name("SP Task Thread");
+     ultramodern::set_native_thread_priority(ultramodern::ThreadPriority::Normal);
+@@ -288,6 +334,23 @@
+             return;
+         }
+ 
++        // An asynchronous audio task (submit_rsp_task): its completion has
++        // been reported; run the copy and hand over the samples waiting on it.
++        if (task == async_audio_marker) {
++            OSTask local;
++            {
++                std::lock_guard lock{ async_audio_mutex };
++                local = async_audio_copies.front();
++                async_audio_copies.pop_front();
++            }
++            if (!ultramodern::rsp::run_task(PASS_RDRAM &local)) {
++                fprintf(stderr, "Failed to execute task type: %" PRIu32 "\n", local.t.type);
++                ULTRAMODERN_QUICK_EXIT();
++            }
++            ultramodern::flush_audio_buffers(PASS_RDRAM ++audio_completed);
++            continue;
++        }
++
+         if (!ultramodern::rsp::run_task(PASS_RDRAM task)) {
+             fprintf(stderr, "Failed to execute task type: %" PRIu32 "\n", task->t.type);
+             ULTRAMODERN_QUICK_EXIT();
+@@ -364,21 +427,24 @@
+         if (events_context.action_queue.wait_dequeue_timed(action, 1ms)) {
+             // Determine the action type and act on it
+             if (const auto* task_action = std::get_if<SpTaskAction>(&action)) {
+-                // Tell the game that the RSP completed instantly. This will allow it to queue other task types, but it won't
+-                // start another graphics task until the RDP is also complete. Games usually preserve the RSP inputs until the RDP
+-                // is finished as well, so sending this early shouldn't be an issue in most cases.
+-                // If this causes issues then the logic can be replaced with responding to yield requests.
+-                sp_complete();
++                // The RSP's part of the task was reported complete when it was submitted (submit_rsp_task);
++                // the RDP's part follows the renderer below (report_list_drawn, unless the renderer reported it
++                // sooner), so the game won't start another graphics task before this one is drawn. Games usually
++                // preserve the RSP inputs until the RDP is finished as well, so the early RSP completion isn't an
++                // issue in most cases.
+                 ultramodern::measure_input_latency();
+ 
+                 PTR(u64) displaylist = task_action->task.t.data_ptr;
+                 ultramodern::extensions::on_displaylist_submitted(displaylist);
+ 
+                 [[maybe_unused]] auto renderer_start = std::chrono::high_resolution_clock::now();
++                list_drawn_reported = false;
++                current_list_wait_us = static_cast<uint32_t>(
++                    std::chrono::duration_cast<std::chrono::microseconds>(renderer_start - task_action->submitted).count());
+                 renderer_context->send_dl(&task_action->task);
+                 [[maybe_unused]] auto renderer_end = std::chrono::high_resolution_clock::now();
+ 
+-                dp_complete();
++                ultramodern::renderer::report_list_drawn();
+                 // TODO hook the parsed event up to the actual parsing point when a callback is added to RT64.
+                 ultramodern::extensions::on_displaylist_parsed(displaylist);
+                 ultramodern::extensions::on_displaylist_completed(displaylist);
+@@ -562,17 +628,35 @@
+     return events_context.vi.get_cur_state()->framebuffer;
+ }
+ 
++static bool g_gfx_sp_complete = true;   // GameDesc::gfx_sp_complete (rt64-3ds)
++void ultramodern::set_gfx_sp_complete(bool on) { g_gfx_sp_complete = on; }
++
+ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
+     OSTask* task = TO_PTR(OSTask, task_);
+ 
+-    // Send gfx tasks to the graphics action queue
++    // Send gfx tasks to the graphics action queue. The RSP's part of the task is reported complete here and now: the
++    // graphics thread used to send that message when it took the list, which is only after the previous list's renderer
++    // work, and with a renderer that takes a list for tens of milliseconds (rt64-3ds on a 3DS) the game's scheduler saw
++    // the RSP busy for most of every frame and held its audio tasks until then. The message is queued like any external
++    // one and reaches the scheduler at its next receive, after it has noted the task as started.
+     if (task->t.type == M_GFXTASK) {
+-        events_context.action_queue.enqueue(SpTaskAction{ *task });
++        events_context.action_queue.enqueue(SpTaskAction{ *task, std::chrono::high_resolution_clock::now() });
++        if (g_gfx_sp_complete) sp_complete();
++        return;
+     }
+-    // Set all other tasks as the RSP task
+-    else {
+-        events_context.sp_task_queue.enqueue(task);
++    // An asynchronous audio task: reported complete at once as well, and run by the task thread from a copy.
++    if (task->t.type == M_AUDTASK && async_audio) {
++        {
++            std::lock_guard lock{ async_audio_mutex };
++            async_audio_copies.push_back(*task);
++        }
++        audio_submitted++;
++        sp_complete();
++        events_context.sp_task_queue.enqueue(async_audio_marker);
++        return;
+     }
++    // Set all other tasks as the RSP task
++    events_context.sp_task_queue.enqueue(task);
+ }
+ 
+ void ultramodern::send_si_message() {
+@@ -583,8 +667,14 @@
+     moodycamel::LightweightSemaphore gfx_thread_ready;
+     moodycamel::LightweightSemaphore task_thread_ready;
+     events_context.rdram = rdram;
+-    events_context.sp.gfx_thread = std::thread{ gfx_thread_func, rdram, &gfx_thread_ready, window_handle };
+-    events_context.sp.task_thread = std::thread{ task_thread_func, rdram, &task_thread_ready };
++    moodycamel::LightweightSemaphore* gfx_ready_ptr = &gfx_thread_ready;
++    moodycamel::LightweightSemaphore* task_ready_ptr = &task_thread_ready;
++    events_context.sp.gfx_thread = ultramodern::HostThread{ultramodern::HostThreadKind::Gfx, [=]() {
++        gfx_thread_func(rdram, gfx_ready_ptr, window_handle);
++    }};
++    events_context.sp.task_thread = ultramodern::HostThread{ultramodern::HostThreadKind::SpTask, [=]() {
++        task_thread_func(rdram, task_ready_ptr);
++    }};
+ 
+     // Wait for the two sp threads to be ready before continuing to prevent the game from
+     // running before we're able to handle RSP tasks.
+@@ -619,7 +709,7 @@
+         throw std::runtime_error("Failed to initialize the renderer");
+     }
+ 
+-    events_context.vi.thread = std::thread{ vi_thread_func };
++    events_context.vi.thread = ultramodern::HostThread{ultramodern::HostThreadKind::Vi, vi_thread_func};
+ }
+ 
+ void ultramodern::join_event_threads() {
+@@ -627,6 +717,15 @@
+     events_context.vi.thread.join();
+ 
+     // Send a null RSP task to indicate that the RSP task thread should exit.
++#ifdef __3DS__
++    // Through an explicit producer: the implicit ones are keyed by
++    // std::this_thread::get_id(), which on the 3DS main thread (not a libctru
++    // thread) is the empty id the queue reserves, so that enqueue fails and
++    // the join below never returns.
++    moodycamel::ProducerToken token(events_context.sp_task_queue);
++    events_context.sp_task_queue.enqueue(token, nullptr);
++#else
+     events_context.sp_task_queue.enqueue(nullptr);
++#endif
+     events_context.sp.task_thread.join();
+ }
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/ultramodern/src/host_thread.cpp b/ultramodern/src/host_thread.cpp
+--- a/ultramodern/src/host_thread.cpp	1969-12-31 20:00:00.000000000 -0400
++++ b/ultramodern/src/host_thread.cpp	2026-11-23 10:03:25.084468474 -0400
+@@ -0,0 +1,131 @@
++#include <cstdio>
++#include <cstdlib>
++#include <utility>
++
++#include "ultramodern/host_thread.hpp"
++
++static ultramodern::host_thread_spec_callback_t spec_callback = nullptr;
++
++void ultramodern::set_host_thread_spec_callback(host_thread_spec_callback_t callback) {
++    spec_callback = callback;
++}
++
++ultramodern::HostThreadSpec ultramodern::get_host_thread_spec(HostThreadKind kind) {
++    if (spec_callback != nullptr) {
++        return spec_callback(kind);
++    }
++#ifdef __3DS__
++    // Defaults for a New 3DS: game code on the app core, the renderer and the
++    // audio microcode on core 2 (audio above the renderer: core 2 does not
++    // timeslice), the pacing threads above the game so their sleeps wake it.
++    switch (kind) {
++        case HostThreadKind::GameStart:
++        case HostThreadKind::Game:    return { 128 * 1024, 0x30, 0 };
++        case HostThreadKind::Gfx:     return { 256 * 1024, 0x2C, 2 };
++        case HostThreadKind::SpTask:  return { 64 * 1024,  0x24, 2 };
++        case HostThreadKind::Vi:
++        case HostThreadKind::Timer:   return { 32 * 1024,  0x28, 0 };
++        case HostThreadKind::Cleaner:
++        case HostThreadKind::Saving:
++        default:                      return { 32 * 1024,  0x30, 0 };
++    }
++#else
++    (void)kind;
++    return { 0, 0, 0 };
++#endif
++}
++
++#ifdef __3DS__
++
++static void host_thread_trampoline(void* arg) {
++    auto* func = static_cast<std::function<void()>*>(arg);
++    (*func)();
++    delete func;
++}
++
++ultramodern::HostThread::HostThread(HostThreadKind kind, std::function<void()> func) {
++    HostThreadSpec spec = get_host_thread_spec(kind);
++    auto* boxed = new std::function<void()>(std::move(func));
++    thread_ = threadCreate(host_thread_trampoline, boxed, spec.stack_size, spec.priority, spec.core, false);
++    if (thread_ == nullptr && spec.core != -2) {
++        // The requested core may be unavailable (a .3dsx under the Homebrew
++        // Launcher, or an Old 3DS): fall back to the default core.
++        fprintf(stderr, "[HostThread] core %d refused for kind %d, using the default core\n", spec.core, (int)kind);
++        thread_ = threadCreate(host_thread_trampoline, boxed, spec.stack_size, spec.priority, -2, false);
++    }
++    if (thread_ == nullptr) {
++        fprintf(stderr, "[HostThread] threadCreate failed for kind %d (stack %zu)\n", (int)kind, spec.stack_size);
++        delete boxed;
++        abort();
++    }
++}
++
++ultramodern::HostThread::HostThread(HostThread&& other) noexcept : thread_(other.thread_) {
++    other.thread_ = nullptr;
++}
++
++ultramodern::HostThread& ultramodern::HostThread::operator=(HostThread&& other) noexcept {
++    if (this != &other) {
++        if (thread_ != nullptr) {
++            join();
++        }
++        thread_ = other.thread_;
++        other.thread_ = nullptr;
++    }
++    return *this;
++}
++
++ultramodern::HostThread::~HostThread() {
++    // std::thread would terminate here; joining is the safer failure mode.
++    if (thread_ != nullptr) {
++        join();
++    }
++}
++
++bool ultramodern::HostThread::joinable() const {
++    return thread_ != nullptr;
++}
++
++void ultramodern::HostThread::join() {
++    if (thread_ != nullptr) {
++        threadJoin(thread_, UINT64_MAX);
++        threadFree(thread_);
++        thread_ = nullptr;
++    }
++}
++
++void ultramodern::HostThread::detach() {
++    if (thread_ != nullptr) {
++        threadDetach(thread_);
++        thread_ = nullptr;
++    }
++}
++
++#else
++
++ultramodern::HostThread::HostThread(HostThreadKind kind, std::function<void()> func) : thread_(std::move(func)) {
++    (void)kind;
++}
++
++ultramodern::HostThread::HostThread(HostThread&& other) noexcept : thread_(std::move(other.thread_)) {}
++
++ultramodern::HostThread& ultramodern::HostThread::operator=(HostThread&& other) noexcept {
++    thread_ = std::move(other.thread_);
++    return *this;
++}
++
++ultramodern::HostThread::~HostThread() = default;
++
++bool ultramodern::HostThread::joinable() const {
++    return thread_.joinable();
++}
++
++void ultramodern::HostThread::join() {
++    thread_.join();
++}
++
++void ultramodern::HostThread::detach() {
++    thread_.detach();
++}
++
++#endif
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/ultramodern/src/mesgqueue.cpp b/ultramodern/src/mesgqueue.cpp
+--- a/ultramodern/src/mesgqueue.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/ultramodern/src/mesgqueue.cpp	2026-11-30 17:28:37.216584462 -0400
+@@ -1,3 +1,4 @@
++#include <cstdio>
+ #include <bitset>
+ #include <thread>
+ 
+@@ -27,12 +28,44 @@
+     requeue_enabled.set(static_cast<int>(EventMessageSource::Dp), mqc.requeue_dp);
+ }
+ 
++// Diagnostic counts for a host's stall watch (rt64-3ds stall_watch.cpp), each
++// only ever incremented: 0 external messages queued, 1 external messages that
++// could not be sent (queue full), 2 game threads resumed, 3 timer thread
++// passes, 4 VI thread passes, 5 idle waits for an external message,
++// 6 blocking receives that waited, 7 blocking sends that waited.
++extern "C" volatile uint32_t ultramodern_dbg_counts[8] = {};
++#define DBG_COUNT(i) (ultramodern_dbg_counts[i] = ultramodern_dbg_counts[i] + 1)
++
++// Raised after every external message is queued, unless the host's gate
++// says otherwise (see ultramodern.hpp); the running game thread's next
++// preemption check delivers the queue. Cleared before the queue is drained,
++// so a message queued meanwhile raises it again.
++extern "C" uint32_t ultramodern_preempt_pending = 0;
++extern "C" uint32_t* ultramodern_preempt_flag = &ultramodern_preempt_pending;
++static ultramodern::preempt_gate_t* preempt_gate = nullptr;
++
++void ultramodern::set_preempt_gate(preempt_gate_t* gate) {
++    preempt_gate = gate;
++}
++
++static inline void raise_preempt() {
++    if (preempt_gate != nullptr && !preempt_gate()) {
++        return;
++    }
++    __atomic_store_n(&ultramodern_preempt_pending, 1u, __ATOMIC_RELEASE);
++    __atomic_store_n(ultramodern_preempt_flag, 1u, __ATOMIC_RELEASE);
++}
++
+ void ultramodern::enqueue_external_message_src(PTR(OSMesgQueue) mq, OSMesg msg, bool jam, EventMessageSource src) {
++    DBG_COUNT(0);
+     external_messages.enqueue({mq, msg, jam, requeue_enabled[static_cast<int>(src)]});
++    raise_preempt();
+ }
+ 
+ void ultramodern::enqueue_external_message(PTR(OSMesgQueue) mq, OSMesg msg, bool jam, bool requeue_if_blocked) {
++    DBG_COUNT(0);
+     external_messages.enqueue({mq, msg, jam, requeue_if_blocked});
++    raise_preempt();
+ }
+ 
+ bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block);
+@@ -41,21 +74,60 @@
+     QueuedMessage to_send;
+     std::vector<QueuedMessage> requeued_messages{};
+     while (external_messages.try_dequeue(to_send)) {
+-        if (!do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false) && to_send.requeue_if_blocked) {
+-            requeued_messages.push_back(to_send);
++        if (!do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false)) {
++            DBG_COUNT(1);
++            if (to_send.requeue_if_blocked) {
++                // mm_rq_coalesce (scripts/patch_requeue_coalesce.py): um evento igual ja esperando basta
++                bool dup = false;
++                for (const QueuedMessage& q : requeued_messages) {
++                    if (q.mq == to_send.mq && q.mesg == to_send.mesg && q.jam == to_send.jam) { dup = true; break; }
++                }
++                if (!dup) requeued_messages.push_back(to_send);
++            }
+         }
+     }
++    {   // mm_rq_stats (scripts/patch_requeue_stats.py)
++        static uint32_t calls = 0, maxn = 0, firstmq = 0;
++        if (requeued_messages.size() > maxn) { maxn = (uint32_t)requeued_messages.size(); firstmq = (uint32_t)requeued_messages[0].mq; }
++        if (++calls % 2000 == 0) { fprintf(stderr, "[mm-rq] max %lu presas, mq %08lX\n", (unsigned long)maxn, (unsigned long)firstmq); maxn = 0; }
++    }
+     for (QueuedMessage& cur_mesg : requeued_messages) {
+         external_messages.enqueue(cur_mesg);
+     }
+ }
+ 
++// libultra's OS_IM_ALL: every interrupt enabled, the state a thread starts in.
++constexpr uint32_t kIntMaskAll = 0x003FFF01u;
++thread_local uint32_t int_mask = kIntMaskAll;
++
++uint32_t ultramodern::set_int_mask(uint32_t mask) {
++    uint32_t old = int_mask;
++    int_mask = mask;
++    return old;
++}
++
++extern "C" void ultramodern_preempt(uint8_t* rdram) {
++    // Only a game thread with a context can switch; the start-up code and
++    // host threads that run recompiled code pass through here too. A thread
++    // that masked every interrupt is in a critical section: it waits.
++    if (!ultramodern::is_game_thread() || ultramodern::this_thread() == NULLPTR || (int_mask & 0x003FFF00u) == 0) {
++        return;
++    }
++    __atomic_store_n(&ultramodern_preempt_pending, 0u, __ATOMIC_ACQ_REL);
++    __atomic_store_n(ultramodern_preempt_flag, 0u, __ATOMIC_ACQ_REL);
++    dequeue_external_messages(PASS_RDRAM1);
++    ultramodern::check_running_queue(PASS_RDRAM1);
++}
++
+ void ultramodern::wait_for_external_message(RDRAM_ARG1) {
+     QueuedMessage to_send;
++    DBG_COUNT(5);
+     external_messages.wait_dequeue(to_send);
+-    if (!do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false) && to_send.requeue_if_blocked) {
+-        external_messages.enqueue(to_send);
++    if (!do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false)) {
++        DBG_COUNT(1);
++        if (to_send.requeue_if_blocked) external_messages.enqueue(to_send);
+     }
++    dequeue_external_messages(PASS_RDRAM1);   // trouble-makers 0001: drenar as outras filas produtoras
+ }
+ 
+ void ultramodern::wait_for_external_message_timed(RDRAM_ARG u32 millis) {
+@@ -91,6 +163,9 @@
+ 
+ bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block) {
+     OSMesgQueue* mq = TO_PTR(OSMesgQueue, mq_);
++#ifdef MM_EVENT_TRACE
++    if ((uint32_t)mq_ == 0x8012ABF0u || (uint32_t)mq_ == 0x801377D0u) fprintf(stderr, "[ev] send mq %08X valid=%d/%d block=%d\n", (uint32_t)mq_, mq->validCount, mq->msgCount, block);
++#endif
+     if (!block) {
+         // If non-blocking, fail if the queue is full.
+         if (MQ_IS_FULL(mq)) {
+@@ -100,6 +175,7 @@
+     else {
+         // Otherwise, yield this thread until the queue has room.
+         while (MQ_IS_FULL(mq)) {
++            DBG_COUNT(7);
+             debug_printf("[Message Queue] Thread %d is blocked on send\n", TO_PTR(OSThread, ultramodern::this_thread())->id);
+             ultramodern::thread_queue_insert(PASS_RDRAM GET_MEMBER(OSMesgQueue, mq_, blocked_on_send), ultramodern::this_thread());
+             ultramodern::run_next_thread_and_wait(PASS_RDRAM1);
+@@ -130,6 +206,9 @@
+ 
+ bool do_recv(RDRAM_ARG PTR(OSMesgQueue) mq_, PTR(OSMesg) msg_, bool block) {
+     OSMesgQueue* mq = TO_PTR(OSMesgQueue, mq_);
++#ifdef MM_EVENT_TRACE
++    if ((uint32_t)mq_ == 0x8012ABF0u || (uint32_t)mq_ == 0x801377D0u) fprintf(stderr, "[ev] recv mq %08X valid=%d block=%d\n", (uint32_t)mq_, mq->validCount, block);
++#endif
+     if (!block) {
+         // If non-blocking, fail if the queue is empty
+         if (MQ_IS_EMPTY(mq)) {
+@@ -138,6 +217,7 @@
+     } else {
+         // Otherwise, yield this thread in a loop until the queue is no longer full
+         while (MQ_IS_EMPTY(mq)) {
++            DBG_COUNT(6);
+             debug_printf("[Message Queue] Thread %d is blocked on receive\n", TO_PTR(OSThread, ultramodern::this_thread())->id);
+             ultramodern::thread_queue_insert(PASS_RDRAM GET_MEMBER(OSMesgQueue, mq_, blocked_on_recv), ultramodern::this_thread());
+             ultramodern::run_next_thread_and_wait(PASS_RDRAM1);
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/ultramodern/src/threadqueue.cpp b/ultramodern/src/threadqueue.cpp
+--- a/ultramodern/src/threadqueue.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/ultramodern/src/threadqueue.cpp	2026-11-23 10:32:48.469126896 -0400
+@@ -1,4 +1,5 @@
+ #include <cassert>
++#include <cstdio>
+ 
+ #include "ultramodern/ultramodern.hpp"
+ 
+@@ -14,6 +15,19 @@
+ void ultramodern::thread_queue_insert(RDRAM_ARG PTR(PTR(OSThread)) queue_, PTR(OSThread) toadd_) {
+     PTR(OSThread)* cur = queue_to_ptr(PASS_RDRAM queue_);
+     OSThread* toadd = TO_PTR(OSThread, toadd_); 
++    // A thread already in the queue isn't put in again: that links it to itself, and every later walk of the queue
++    // goes round for good, which hangs the game. osStartThread on a thread that isn't stopped does it without
++    // ULTRAMODERN_LIBULTRA_THREAD_STOP; anything else that does is said once, so it can be found.
++    for (PTR(OSThread) queued = *cur; queued != NULLPTR; queued = TO_PTR(OSThread, queued)->next) {
++        if (queued == toadd_) {
++            static bool reported = false;
++            if (!reported) {
++                reported = true;
++                fprintf(stderr, "ultramodern: thread %d was put in a queue it was in already\n", toadd->id);
++            }
++            return;
++        }
++    }
+     debug_printf("[Thread Queue] Inserting thread %d into queue 0x%08X\n", toadd->id, (uintptr_t)queue_);
+     while (*cur && TO_PTR(OSThread, *cur)->priority > toadd->priority) {
+         cur = &TO_PTR(OSThread, *cur)->next;
+@@ -41,16 +55,22 @@
+ }
+ 
+ bool ultramodern::thread_queue_remove(RDRAM_ARG PTR(PTR(OSThread)) queue_, PTR(OSThread) t_) {
++    // osDestroyThread passes a thread that isn't stopped but is on no queue (one that ran and returned) with a null
++    // queue: there is nothing to take it off, as upstream's loop never started for one.
++    if (queue_ == NULLPTR) {
++        return false;
++    }
+     debug_printf("[Thread Queue] Removing thread %d from queue 0x%08X\n", TO_PTR(OSThread, t_)->id, (uintptr_t)queue_);
+ 
+-    PTR(PTR(OSThread)) cur = queue_;
+-    while (cur != NULLPTR) {
+-        PTR(OSThread)* cur_ptr = queue_to_ptr(PASS_RDRAM queue_);
+-        if (*cur_ptr == t_) {
+-            *cur_ptr = TO_PTR(OSThread, *cur_ptr)->next;
++    PTR(OSThread)* cur = queue_to_ptr(PASS_RDRAM queue_);
++    while (*cur != NULLPTR) {
++        OSThread* cur_thread = TO_PTR(OSThread, *cur);
++        if (*cur == t_) {
++            *cur = cur_thread->next;
++            cur_thread->next = NULLPTR;
+             return true;
+         }
+-        cur = TO_PTR(OSThread, *cur_ptr)->next;
++        cur = &cur_thread->next;
+     }
+ 
+     return false;
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/ultramodern/src/threads.cpp b/ultramodern/src/threads.cpp
+--- a/ultramodern/src/threads.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/ultramodern/src/threads.cpp	2026-11-23 10:32:48.469149996 -0400
+@@ -1,5 +1,10 @@
+ #include <cstdio>
+ #include <thread>
++#include <chrono>
++#include <mutex>
++#ifdef __3DS__
++#include <3ds.h>
++#endif
+ #include <cassert>
+ #include <string>
+ 
+@@ -34,6 +39,79 @@
+ thread_local bool is_game_thread = false;
+ thread_local PTR(OSThread) thread_self = NULLPTR;
+ 
++// CPU accounting (ultramodern::get_thread_loads): a slot per game thread,
++// its counters written only by that thread, between its wake-up and its
++// next wait, so no lock sits on the switch path; the slot table itself is
++// locked for allocation and reading.
++namespace {
++constexpr size_t kLoadSlots = 32;
++struct LoadSlot {
++    PTR(OSThread) thread = NULLPTR;
++    uint32_t ticks = 0;
++    uint32_t wakeups = 0;
++    bool used = false;
++};
++LoadSlot load_slots[kLoadSlots];
++std::mutex load_slots_mutex;
++
++uint32_t load_now() {
++#ifdef __3DS__
++    return (uint32_t)svcGetSystemTick();
++#else
++    return (uint32_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++#endif
++}
++
++int32_t load_slot_alloc(PTR(OSThread) t) {
++    std::lock_guard lock{ load_slots_mutex };
++    for (size_t i = 0; i < kLoadSlots; i++) {
++        if (!load_slots[i].used) {
++            load_slots[i] = LoadSlot{ t, 0, 0, true };
++            return (int32_t)i;
++        }
++    }
++    return -1;
++}
++
++void load_slot_free(int32_t slot) {
++    if (slot < 0) return;
++    std::lock_guard lock{ load_slots_mutex };
++    load_slots[slot].used = false;
++}
++
++// The thread was woken and runs from now on.
++void load_start(UltraThreadContext* c) {
++    if (c->load_slot < 0) return;
++    load_slots[c->load_slot].wakeups++;
++    uint32_t now = load_now();
++    c->load_since = now != 0 ? now : 1;
++}
++
++// The thread stops running: it is about to wait, or it ends.
++void load_stop(UltraThreadContext* c) {
++    if (c->load_slot < 0 || c->load_since == 0) return;
++    load_slots[c->load_slot].ticks += load_now() - c->load_since;
++    c->load_since = 0;
++}
++}   // namespace
++
++size_t ultramodern::get_thread_loads(ThreadLoad* out, size_t max) {
++    std::lock_guard lock{ load_slots_mutex };
++    size_t n = 0;
++    for (size_t i = 0; i < kLoadSlots && n < max; i++) {
++        if (load_slots[i].used) out[n++] = ThreadLoad{ load_slots[i].thread, load_slots[i].ticks, load_slots[i].wakeups };
++    }
++    return n;
++}
++
++uint32_t ultramodern::thread_load_tick_rate() {
++#ifdef __3DS__
++    return SYSCLOCK_ARM11;
++#else
++    return 1000000;
++#endif
++}
++
+ void ultramodern::set_entrypoint_thread() {
+     ::is_game_thread = true;
+     ::is_entrypoint_thread = true;
+@@ -137,6 +215,16 @@
+     //         break;
+     // }
+ }
++#elif defined(__3DS__)
++// libctru threads have no names, and their priority and core are fixed at
++// creation by the HostThreadSpec, so both are no-ops here.
++void ultramodern::set_native_thread_name(const std::string& name) {
++    (void)name;
++}
++
++void ultramodern::set_native_thread_priority(ThreadPriority pri) {
++    (void)pri;
++}
+ #elif defined(__APPLE__)
+ void ultramodern::set_native_thread_name(const std::string& name) {
+     if (name.length() > 15) {
+@@ -148,10 +236,24 @@
+ }
+ 
+ void ultramodern::set_native_thread_priority(ThreadPriority pri) {}
++#elif defined(__EMSCRIPTEN__)
++#include <emscripten/threading.h>
++
++void ultramodern::set_native_thread_name(const std::string& name) {
++    emscripten_set_thread_name(pthread_self(), name.c_str());
++}
++
++// Web workers have no priorities.
++void ultramodern::set_native_thread_priority(ThreadPriority pri) {}
+ #endif
+ 
++extern "C" volatile uint32_t ultramodern_dbg_counts[8];
++
+ void wait_for_resumed(RDRAM_ARG UltraThreadContext* thread_context) {
++    load_stop(thread_context);
+     thread_context->running.wait();
++    ultramodern_dbg_counts[2] = ultramodern_dbg_counts[2] + 1;
++    load_start(thread_context);
+     // If this thread's context was replaced by another thread or deleted, destroy it again from its own context.
+     // This will trigger thread cleanup instead.
+     if (TO_PTR(OSThread, ultramodern::this_thread())->context != thread_context) {
+@@ -220,6 +322,8 @@
+         debug_printf("[Thread] Thread destroyed before being started: %d\n", self->id);
+     }
+ 
++    load_stop(thread_context);
++
+     // Check if the thread hasn't been destroyed or replaced. If so, then the thread terminated or destroyed itself,
+     // so mark this thread as destroyed and run the next queued thread.
+     if (self->context == thread_context) {
+@@ -237,7 +341,26 @@
+ 
+     // If this is a game thread, insert the new thread into the running queue and then check the running queue.
+     if (thread_self) {
++#if ULTRAMODERN_LIBULTRA_THREAD_STOP
++        // Only a stopped thread can be started (libultra ignores the call otherwise).
++        if (t->state != OSThreadState::STOPPED) {
++            return;
++        }
++        // A thread stopped by another thread while it was blocked on a message queue goes back on that queue,
++        // and the queue's first waiter is made runnable so that it rechecks the queue, like libultra does.
++        // Messages that arrived while the thread was stopped are picked up that way.
++        if (t->queue != NULLPTR && t->queue != ultramodern::running_queue) {
++            PTR(PTR(OSThread)) waiting_queue = t->queue;
++            ultramodern::thread_queue_insert(PASS_RDRAM waiting_queue, t_);
++            t->state = OSThreadState::BLOCKED;
++            ultramodern::schedule_running_thread(PASS_RDRAM ultramodern::thread_queue_pop(PASS_RDRAM waiting_queue));
++        }
++        else {
++            ultramodern::schedule_running_thread(PASS_RDRAM t_);
++        }
++#else
+         ultramodern::schedule_running_thread(PASS_RDRAM t_);
++#endif
+         ultramodern::check_running_queue(PASS_RDRAM1);
+     }
+     // Otherwise, immediately start the thread and terminate this one.
+@@ -263,7 +386,10 @@
+     // Pass the context as an argument to the thread function to ensure that it can't get cleared before the thread captures its value.
+     UltraThreadContext* context = new UltraThreadContext{};
+     t->context = context;
+-    context->host_thread = std::thread{_thread_func, PASS_RDRAM t_, entrypoint, arg, t->context};
++    context->load_slot = load_slot_alloc(t_);
++    context->host_thread = ultramodern::HostThread{ultramodern::HostThreadKind::Game, [=]() {
++        _thread_func(PASS_RDRAM t_, entrypoint, arg, context);
++    }};
+ 
+     // Wait until the thread is initialized to indicate that it's ready to be started.
+     context->initialized.wait();
+@@ -276,11 +402,35 @@
+     }
+     // Check if the thread is stopping itself (arg is null or thread_self).
+     if (t_ == thread_self) {
++#if ULTRAMODERN_LIBULTRA_THREAD_STOP
++        // Stopped, so that osStartThread starts it again: a running thread's state is still QUEUED from when it was
++        // scheduled, and osStartThread ignores a thread that isn't stopped.
++        TO_PTR(OSThread, t_)->state = OSThreadState::STOPPED;
++#endif
+         ultramodern::run_next_thread_and_wait(PASS_RDRAM1);
+     }
++#if ULTRAMODERN_LIBULTRA_THREAD_STOP
++    // Stopping another thread: it is either waiting in the running queue or blocked on a message queue (only one
++    // game thread runs at a time). Take it off that queue so nothing schedules it until osStartThread, but keep
++    // t->queue so that osStartThread can put a blocked thread back where it was waiting.
++    else {
++        OSThread* t = TO_PTR(OSThread, t_);
++        if (t->state == OSThreadState::STOPPED) {
++            return;
++        }
++        if (t->queue != NULLPTR) {
++            ultramodern::thread_queue_remove(PASS_RDRAM t->queue, t_);
++        }
++        if (t->queue == ultramodern::running_queue) {
++            t->queue = NULLPTR;
++        }
++        t->state = OSThreadState::STOPPED;
++    }
++#else
+     else {
+         assert(false);
+     }
++#endif
+ }
+ 
+ extern "C" void osDestroyThread(RDRAM_ARG PTR(OSThread) t_) {
+@@ -341,7 +491,7 @@
+     return thread_self;
+ }
+ 
+-static std::thread thread_cleaner_thread;
++static ultramodern::HostThread thread_cleaner_thread;
+ static moodycamel::BlockingConcurrentQueue<UltraThreadContext*> deleted_threads{};
+ extern std::atomic_bool exited;
+ 
+@@ -353,13 +503,14 @@
+             debug_printf("[Cleanup] Deleting thread context %p\n", to_delete);
+ 
+             to_delete->host_thread.join();
++            load_slot_free(to_delete->load_slot);
+             delete to_delete;
+         }
+     }
+ }
+ 
+ void ultramodern::init_thread_cleanup() {
+-    thread_cleaner_thread = std::thread{thread_cleaner_func};
++    thread_cleaner_thread = ultramodern::HostThread{ultramodern::HostThreadKind::Cleaner, thread_cleaner_func};
+ }
+ 
+ void ultramodern::cleanup_thread(UltraThreadContext *cur_context) {
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=N64Recomp' '--exclude=xxHash' '--exclude=miniz' '--exclude=o1heap' a/ultramodern/src/timer.cpp b/ultramodern/src/timer.cpp
+--- a/ultramodern/src/timer.cpp	2026-08-30 18:34:39.000000000 -0400
++++ b/ultramodern/src/timer.cpp	2026-11-23 10:03:25.168468828 -0400
+@@ -1,4 +1,6 @@
++#include <map>
+ #include <thread>
++#include <utility>
+ #include <variant>
+ #include <set>
+ #include "blockingconcurrentqueue.h"
+@@ -29,8 +31,19 @@
+     OSMesg msg;
+ };
+ 
++// The timer as osSetTimer set it. The timer thread keeps its own copy and
++// never reads the game's OSTimer: the game may rewrite that struct while the
++// thread still holds the timer (stopping and restarting the same timer each
++// frame, the stop processed later), and a set ordered by the struct's own
++// timestamp then broke. An erase that missed left a fired one-shot timer at
++// its front, fired again at once without end: the thread spun above the game
++// threads and the game stopped (Banjo-Kazooie on the 3DS).
+ struct AddTimerAction {
+     PTR(OSTimer) timer;
++    OSTime timestamp;
++    OSTime interval;
++    PTR(OSMesgQueue) mq;
++    OSMesg msg;
+ };
+ 
+ struct RemoveTimerAction {
+@@ -40,7 +53,7 @@
+ using Action = std::variant<AddTimerAction, RemoveTimerAction>;
+ 
+ struct {
+-    std::thread thread;
++    ultramodern::HostThread thread;
+     moodycamel::BlockingConcurrentQueue<Action> action_queue{};
+ } timer_context;
+ 
+@@ -66,38 +79,46 @@
+     return duration_to_ticks(std::chrono::high_resolution_clock::now() - start_time);
+ }
+ 
++extern "C" volatile uint32_t ultramodern_dbg_counts[8];   // mesgqueue.cpp
++
+ void timer_thread(RDRAM_ARG1) {
+     ultramodern::set_native_thread_name("Timer Thread");
+     ultramodern::set_native_thread_priority(ultramodern::ThreadPriority::VeryHigh);
+ 
+-    // Lambda comparator function to keep the set ordered
+-    auto timer_sort = [PASS_RDRAM1](PTR(OSTimer) a_, PTR(OSTimer) b_) {
+-        OSTimer* a = TO_PTR(OSTimer, a_);
+-        OSTimer* b = TO_PTR(OSTimer, b_);
+-
+-        // Order by timestamp if the timers have different timestamps
+-        if (a->timestamp != b->timestamp) {
+-            return a->timestamp < b->timestamp;
+-        }
++    // The active timers by timer, and in firing order (timestamp, then
++    // timer), both from the copies the actions carry.
++    struct ActiveTimer {
++        OSTime timestamp;
++        OSTime interval;
++        PTR(OSMesgQueue) mq;
++        OSMesg msg;
++    };
++    std::map<PTR(OSTimer), ActiveTimer> active_timers;
++    std::set<std::pair<OSTime, PTR(OSTimer)>> firing_order;
+ 
+-        // If they have the exact same timestamp then order by address instead
+-        return a < b;
++    auto remove_timer = [&](PTR(OSTimer) timer) {
++        auto it = active_timers.find(timer);
++        if (it != active_timers.end()) {
++            firing_order.erase({ it->second.timestamp, timer });
++            active_timers.erase(it);
++        }
+     };
+ 
+-    // Ordered set of timers that are currently active
+-    std::set<PTR(OSTimer), decltype(timer_sort)> active_timers{timer_sort};
+-    
+     // Lambda to process a timer action to handle adding and removing timers
+     auto process_timer_action = [&](const Action& action) {
+         // Determine the action type and act on it
+         if (const auto* add_action = std::get_if<AddTimerAction>(&action)) {
+-            active_timers.insert(add_action->timer);
++            // Setting a timer that is still active replaces it.
++            remove_timer(add_action->timer);
++            active_timers[add_action->timer] = ActiveTimer{ add_action->timestamp, add_action->interval, add_action->mq, add_action->msg };
++            firing_order.insert({ add_action->timestamp, add_action->timer });
+         } else if (const auto* remove_action = std::get_if<RemoveTimerAction>(&action)) {
+-            active_timers.erase(remove_action->timer);
++            remove_timer(remove_action->timer);
+         }
+     };
+ 
+     while (true) {
++        ultramodern_dbg_counts[3] = ultramodern_dbg_counts[3] + 1;
+         // Empty the action queue
+         Action cur_action;
+         while (timer_context.action_queue.try_dequeue(cur_action)) {
+@@ -105,43 +126,41 @@
+         }
+ 
+         // If there's no timer to act on, wait for one to come in from the action queue
+-        while (active_timers.empty()) {
++        while (firing_order.empty()) {
+             timer_context.action_queue.wait_dequeue(cur_action);
+             process_timer_action(cur_action);
+         }
+ 
+-        // Get the timer that's closest to running out
+-        PTR(OSTimer) cur_timer_ = *active_timers.begin();
+-        OSTimer* cur_timer = TO_PTR(OSTimer, cur_timer_);
+-
+-        // Remove the timer from the queue (it may get readded if waiting is interrupted)
+-        active_timers.erase(cur_timer_);
++        // The timer that's closest to running out
++        const OSTime timestamp = firing_order.begin()->first;
++        const PTR(OSTimer) cur_timer_ = firing_order.begin()->second;
+ 
+         // Determine how long to wait to reach the timer's timestamp
+-        auto wait_duration = ticks_to_timepoint(cur_timer->timestamp) - std::chrono::high_resolution_clock::now();
++        auto wait_duration = ticks_to_timepoint(timestamp) - std::chrono::high_resolution_clock::now();
+ 
+         // Wait for either the duration to complete or a new action to come through
+         if (wait_duration.count() >= 0 && timer_context.action_queue.wait_dequeue_timed(cur_action, wait_duration)) {
+-            // Timer was interrupted by a new action 
+-            // Add the current timer back to the queue (done first in case the action is to remove this timer)
+-            active_timers.insert(cur_timer_);
+-            // Process the new action
++            // Timer was interrupted by a new action: process it, then look again
+             process_timer_action(cur_action);
+         }
+         else {
+             // Waiting for the timer completed, so send the timer's message to its message queue
+-            ultramodern::enqueue_external_message_src(cur_timer->mq, cur_timer->msg, false, ultramodern::EventMessageSource::Timer);
++            ActiveTimer fired = active_timers[cur_timer_];
++            firing_order.erase(firing_order.begin());
++            active_timers.erase(cur_timer_);
++            ultramodern::enqueue_external_message_src(fired.mq, fired.msg, false, ultramodern::EventMessageSource::Timer);
+             // If the timer has a specified interval then reload it with that value
+-            if (cur_timer->interval != 0) {
+-                cur_timer->timestamp = cur_timer->interval + time_now();
+-                active_timers.insert(cur_timer_);
++            if (fired.interval != 0) {
++                fired.timestamp = fired.interval + time_now();
++                active_timers[cur_timer_] = fired;
++                firing_order.insert({ fired.timestamp, cur_timer_ });
+             }
+         }
+     }
+ }
+ 
+ void ultramodern::init_timers(RDRAM_ARG1) {
+-    timer_context.thread = std::thread{ timer_thread, PASS_RDRAM1 };
++    timer_context.thread = ultramodern::HostThread{ultramodern::HostThreadKind::Timer, [=]() { timer_thread(PASS_RDRAM1); }};
+     timer_context.thread.detach();
+ }
+ 
+@@ -192,7 +211,7 @@
+     t->mq = mq;
+     t->msg = msg;
+ 
+-    timer_context.action_queue.enqueue(AddTimerAction{ t_ });
++    timer_context.action_queue.enqueue(AddTimerAction{ t_, t->timestamp, interval, mq, msg });
+ 
+     return 0;
+ }

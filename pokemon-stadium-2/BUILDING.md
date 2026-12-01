@@ -1,6 +1,6 @@
 # Compilando o Pokémon Stadium 2 para New 3DS
 
-> Não é preciso compilar para jogar: baixe o `.cia` ou o `.3dsx` nos [releases](../../releases).
+> Não é preciso compilar para jogar: baixe o `.cia` ou o `.3dsx` nos [releases](https://github.com/leonzordhue/N64-3DS-Ports/releases?q=stadium).
 > Compilar é um processo avançado (Linux/WSL, ~30 min de geração de código) e **exige a sua ROM**.
 > Nenhum código gerado a partir da ROM fica neste repositório.
 
@@ -29,7 +29,7 @@
 mkdir ~/stadium2-3ds && cd ~/stadium2-3ds
 git clone --recursive https://github.com/michiiik/pokemonStadiumGSRecomp.git
 git clone --recursive https://github.com/oneup03/BanjoRecomp3D.git
-git clone <este repositório> s2-3ds-repo
+git clone https://github.com/leonzordhue/N64-3DS-Ports.git ports && ln -s ports/pokemon-stadium-2 s2-3ds-repo
 mkdir -p s2-3ds/lib && cp -r s2-3ds-repo/source/* s2-3ds/
 git clone https://github.com/N64Recomp/N64ModernRuntime.git s2-3ds/lib/N64ModernRuntime
 

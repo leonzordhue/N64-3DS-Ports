@@ -1,0 +1,1215 @@
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=OpenDSP' '--exclude=GamepadMotionHelpers' a/src/platform/input_hid.cpp b/src/platform/input_hid.cpp
+--- a/src/platform/input_hid.cpp	2026-11-12 00:24:56.000000000 -0400
++++ b/src/platform/input_hid.cpp	2026-11-23 10:49:39.967526784 -0400
+@@ -38,6 +38,9 @@
+     HidLock() { LightLock_Init(&lock); }
+ } g_hid;
+ volatile bool g_cstick_buttons = true;
++// [Proton] Turok 2 3DS: dois analógicos de FPS (input_set_fps_sticks). Circle Pad = botões C (andar e desviar),
++// C-Stick = stick do N64 (virar e mirar), eixo vertical invertido como no PC (o jogo olha para baixo com o stick para cima).
++volatile bool g_fps_sticks = false;
+ volatile bool g_dpad_stick = false;       // input_set_dpad_stick
+ volatile bool g_cstick_up = true;       // C-Stick up presses C-Up (settings menu)
+ volatile bool g_cstick_down = true;     // C-Stick down presses C-Down (settings menu)
+@@ -232,6 +235,7 @@
+ }
+ 
+ void recomp3ds::input_set_cstick_buttons(bool on) { g_cstick_buttons = on; }
++void recomp3ds::input_set_fps_sticks(bool on) { g_fps_sticks = on; }
+ void recomp3ds::input_set_dpad_stick(bool on) { g_dpad_stick = on; }
+ void recomp3ds::input_set_cstick_camera(uint16_t hold, uint16_t lead_ms, uint16_t press_ms, uint16_t period_ms) {
+     g_cam_cfg.store(uint64_t(hold) | (uint64_t(lead_ms) << 16) | (uint64_t(press_ms) << 32) | (uint64_t(period_ms) << 48));
+@@ -385,6 +389,19 @@
+     for (uint32_t i = 0; i < m.count; i++) {
+         if (h & m.map[i].keys) b |= m.map[i].n64;
+     }
++    if (g_fps_sticks) {
++        float mx, my;
++        stick_value(g_cpad, g_stick_dz, &mx, &my);
++        if (my > CSTICK_BUTTON) b |= N64_CUP;
++        if (my < -CSTICK_BUTTON) b |= N64_CDOWN;
++        if (mx < -CSTICK_BUTTON) b |= N64_CLEFT;
++        if (mx > CSTICK_BUTTON) b |= N64_CRIGHT;
++        b |= touch_pad_held();
++        *buttons = b;
++        stick_value(g_cstick, g_cstick_dz, x, y);
++        *y = -*y;
++        return true;
++    }
+     if (g_cstick_buttons) {
+         float cx, cy;
+         stick_value(g_cstick, g_cstick_dz, &cx, &cy);
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=OpenDSP' '--exclude=GamepadMotionHelpers' a/src/platform/log.cpp b/src/platform/log.cpp
+--- a/src/platform/log.cpp	2026-11-12 00:24:56.000000000 -0400
++++ b/src/platform/log.cpp	2026-11-21 00:38:44.365051588 -0400
+@@ -105,9 +105,13 @@
+ volatile bool g_sync_request = false;
+ 
+ void writer_thread(void*) {
++    u64 last_sync = svcGetSystemTick();
+     while (g_writer_run) {
+-        drain_ring();
++        // Azahar keeps the last write in its host buffer until a flush; a test
++        // killed by rodar_teste.py lost that tail (P25). One flush a second.
++        if (drain_ring() && svcGetSystemTick() - last_sync > SYSCLOCK_ARM11) g_sync_request = true;
+         if (g_sync_request && g_file != nullptr) {
++            last_sync = svcGetSystemTick();
+             g_sync_request = false;
+             g_write_since = svcGetSystemTick() | 1;
+             fsync(fileno(g_file));
+@@ -172,6 +176,7 @@
+ const devoptab_t* g_screen = nullptr;
+ LightLock g_screen_lock;
+ volatile bool g_screen_dirty = false;   // the console drew since screen_flush
++volatile bool g_screen_taken = false;   // recomp3ds::screen_take: the game draws the touch screen
+ 
+ // Who has the touch screen (screen_bottom_update): the console, writing its
+ // framebuffer, or the renderer, drawing the game's HUD there with the
+@@ -226,6 +231,18 @@
+     LightLock_Init(&g_ring_lock);
+     char path[192];
+     snprintf(path, sizeof(path), "%s/log.txt", base_path);
++    {
++        // D48 (nexus): the last two runs' logs kept as log-1.txt and log-2.txt
++        // (a run that crashed, or one the player only reports after starting
++        // the game again, is not written over). FAT's rename refuses an
++        // existing target: the oldest goes first.
++        char older[192], old1[192];
++        snprintf(older, sizeof(older), "%s/log-2.txt", base_path);
++        snprintf(old1, sizeof(old1), "%s/log-1.txt", base_path);
++        remove(older);
++        rename(old1, older);
++        rename(path, old1);
++    }
+     g_file = fopen(path, "w");
+     // 3dslink owns stdout and stderr through its own socket devoptab; leave
+     // that alone.
+@@ -307,7 +324,7 @@
+     va_start(ap, fmt);
+     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+     va_end(ap);
+-    if (n <= 0 || g_screen == nullptr) return;
++    if (n <= 0 || g_screen == nullptr || g_screen_taken) return;
+     if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
+     LightLock_Lock(&g_screen_lock);
+     g_screen->write_r(_REENT, nullptr, buf, (size_t)n);
+@@ -323,7 +340,7 @@
+ // when the main thread that does both otherwise may be the one stuck.
+ // Skipped while another thread holds the console.
+ void recomp3ds::screen_alert(const char* text, int row) {
+-    if (g_screen == nullptr || LightLock_TryLock(&g_screen_lock) != 0) return;
++    if (g_screen == nullptr || g_screen_taken || LightLock_TryLock(&g_screen_lock) != 0) return;
+     char buf[64];
+     const int n = snprintf(buf, sizeof(buf), "\x1b[%d;0H\x1b[31m%-39.39s\x1b[0m", row, text);
+     g_screen->write_r(_REENT, nullptr, buf, (size_t)n);
+@@ -350,6 +367,9 @@
+ // kernel's flush on this core (gfxFlushBuffers asks the GSP module on core
+ // 1, and the renderer's frame end no longer flushes the whole linear heap).
+ // The same for the copy the renderer's GPU reads, then the renderer is told.
++void recomp3ds::screen_take(bool taken) { g_screen_taken = taken; }
++bool recomp3ds::screen_taken() { return g_screen_taken; }
++
+ void recomp3ds::screen_flush() {
+     if (!g_screen_dirty) return;
+     g_screen_dirty = false;
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=OpenDSP' '--exclude=GamepadMotionHelpers' a/src/platform/recomp3ds.h b/src/platform/recomp3ds.h
+--- a/src/platform/recomp3ds.h	2026-11-12 00:24:56.000000000 -0400
++++ b/src/platform/recomp3ds.h	2026-11-30 09:44:30.915074134 -0400
+@@ -138,6 +138,8 @@
+     void (*register_patches)() = nullptr;
+     std::string (*get_game_thread_name)(const OSThread* t) = nullptr;   // optional
+     rt64_3ds::RenderDesc render;
++    bool gfx_sp_complete = true;        // false: a gfx task sends no SP message (Mischief Makers: its SP queue is audio's)
++    bool requeue_sp = true;             // false: SP events lossy, as on the N64 (Mischief Makers)
+     bool null_renderer = false;         // bring-up: accept display lists, draw nothing
+     bool audio_hle = false;             // run the audio task on the CPU (audio_hle_family) instead of the recompiled RSP code
+     recomp3ds::AudioHle audio_hle_family = recomp3ds::AudioHle::Naudio;           // which microcode the audio task is
+@@ -262,6 +264,22 @@
+ // Ask the runtime to shut the game down (from the HOME prompt or a script).
+ void request_exit();
+ 
++// While taken, the console (menu rows, stats line, alerts) does not write the
++// touch screen: the game draws there itself (Pokemon Stadium 2's Game Pak screen).
++void screen_take(bool taken);
++bool screen_taken();
++
++// Open the touch-screen settings menu on a page, or close it, from any thread
++// (the main thread does it on its next update); and whether it is open.
++// For a game that holds its start on a menu page (Pokemon Stadium 2's Game Pak
++// screen, as the S1 does before its game starts).
++void settings_menu_request_open(MenuPage page);
++void settings_menu_request_close();
++bool settings_menu_is_open();
++// 0104: true while a game wants SELECT for itself (the S2's GB Tower): SELECT
++// then goes only to the game, and a tap on the touch screen opens the menu.
++extern volatile bool g_select_to_game;
++
+ // sdmc:/3ds/<sd_dir>
+ const char* base_path();
+ 
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=OpenDSP' '--exclude=GamepadMotionHelpers' a/src/platform/recomp3ds_internal.h b/src/platform/recomp3ds_internal.h
+--- a/src/platform/recomp3ds_internal.h	2026-11-12 00:24:56.000000000 -0400
++++ b/src/platform/recomp3ds_internal.h	2026-11-23 10:49:51.946489798 -0400
+@@ -56,6 +56,7 @@
+     void input_set_deadzones(int stick_percent, int cstick_percent);
+     void input_set_cstick_up(bool on);  // C-Stick up presses C-Up (off: nothing)
+     void input_set_cstick_down(bool on);    // C-Stick down presses C-Down (off: nothing)
++    void input_set_fps_sticks(bool on);     // [Proton] Turok 2: Circle Pad = C (andar), C-Stick = stick (mirar)
+     // The buttons the Controls page maps, in its order (input_hid.cpp):
+     // A, B, X, Y, L, R, ZL, ZR, D-pad up, down, left, right. START, SELECT
+     // and HOME are not mapped there (START stays the game's, SELECT and HOME
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=OpenDSP' '--exclude=GamepadMotionHelpers' a/src/platform/recomp3ds_run.cpp b/src/platform/recomp3ds_run.cpp
+--- a/src/platform/recomp3ds_run.cpp	2026-11-12 00:24:56.000000000 -0400
++++ b/src/platform/recomp3ds_run.cpp	2026-11-30 09:44:30.917027536 -0400
+@@ -1,3 +1,5 @@
++#include <typeinfo>
++#include <exception>
+ // The 3DS entry point: console services, the runtime's callbacks, and the
+ // runtime itself. The game supplies a GameDesc; everything else is shared.
+ #include <3ds.h>
+@@ -15,6 +17,7 @@
+ 
+ #include "librecomp/addresses.hpp"
+ namespace recomp { uint32_t heap_rdram_address() __attribute__((weak)); }
++namespace rt64_3ds { void p19_take(uint32_t out[4]); }   // P19 (rt64_3ds_context.cpp)
+ #include "librecomp/game.hpp"
+ #include "librecomp/rsp.hpp"
+ #ifdef RECOMP_STATIC_MODS
+@@ -421,7 +424,15 @@
+ }
+ 
+ void on_new_failed() { fatal("out of memory (operator new failed)"); }
+-void on_terminate() { fatal("std::terminate (an uncaught exception or a failed new)"); }
++void on_terminate() {   // 0087: name the exception
++    if (std::exception_ptr e = std::current_exception()) {
++        try { std::rethrow_exception(e); }
++        catch (const std::exception& x) { fprintf(stderr, "recomp3ds: terminate: %s: %s\n", typeid(x).name(), x.what()); }
++        catch (...) { fprintf(stderr, "recomp3ds: terminate: non-std exception\n"); }
++    } else fprintf(stderr, "recomp3ds: terminate: no active exception\n");
++    fflush(stderr);
++    fatal("std::terminate (an uncaught exception or a failed new)");
++}
+ void on_exit_called() { fatal("exit() was called (an error exit; the message before it in the log says why)"); }
+ 
+ // Core 1's share for the application: APT takes up to 80%, PM (which
+@@ -634,8 +645,21 @@
+         // capture for the host tools instead), and says so on the touch screen.
+         static u64 select_since = 0;
+         static bool fired = false;
+-        const u32 held = recomp3ds::input_raw_held() | recomp3ds::autotest_keys();   // settings_menu_update's scan
+-        if (update_rosalina_throttle(held)) {
++        const u32 raw_held = recomp3ds::input_raw_held() | recomp3ds::autotest_keys();   // settings_menu_update's scan
++        // 0104: in the GB Tower SELECT belongs to the game while the menu is shut
++        // (no menu, no screenshot); a tap on the touch screen, on its release so
++        // the menu does not take the same touch, opens the menu.
++        // shortcut: a Touch button set in the menu also opens it there; fine while both default to None.
++        const bool select_to_game = recomp3ds::g_select_to_game && !recomp3ds::settings_menu_is_open();
++        const u32 held = select_to_game ? raw_held & ~KEY_SELECT : raw_held;
++        {
++            static bool touch_was = false;
++            int touch_x = 0, touch_y = 0;
++            const bool touch_now = (raw_held & KEY_TOUCH) != 0 || recomp3ds::autotest_touch(&touch_x, &touch_y);
++            if (select_to_game && touch_was && !touch_now) recomp3ds::settings_menu_toggle();
++            touch_was = touch_now;
++        }
++        if (update_rosalina_throttle(raw_held)) {   // 0104: the real keys
+             // Rosalina's combo. Its SELECT neither opens the settings menu
+             // nor takes a screenshot, and no screenshot starts while the rest
+             // of the combo may be on its way.
+@@ -883,6 +907,15 @@
+                 st.dl_per_sec, want_fps, st.late_frames, st.max_gap_ms, busy0, busy1, core2, core3, ucode_ms, ucode_tasks, recomp3ds::audio_frames_queued(),
+                 (unsigned long)ac.submitted, (unsigned long)ac.rate, (unsigned long)ac.underruns, (unsigned long)ac.dropped, (unsigned long)(ac.low_water == 0xFFFFFFFFu ? 0u : ac.low_water),
+                 (unsigned long)(mallinfo().arena / 1024), rheap, hle_stats, hle_ms.c_str(), preempt_stats, rom_stats, game_stats, thread_stats.c_str());
++        // P19: gfx tasks over this interval, on a line of its own (the stats
++        // line is near the log's 512-character cut). Taken every second
++        // whatever the log level, so each line covers one interval only.
++        {
++            uint32_t p19[4];
++            rt64_3ds::p19_take(p19);
++            if (log_stats) fprintf(stderr, "stats: p19 gfx recv %lu drawn %lu notdrawn %lu passedover %lu in %lu ms\n", (unsigned long)p19[0], (unsigned long)p19[1],
++                                   (unsigned long)p19[2], (unsigned long)p19[3], (unsigned long)(interval * 1000 / SYSCLOCK_ARM11));
++        }
+         // On a line of its own: the log cuts lines at 512 characters.
+         if (log_stats && dsp_stats[0] != '\0') fprintf(stderr, "%s\n", dsp_stats + 1);
+         // dbg_profile 2 or 3: the game's hottest functions, every 10 s whatever the log level.
+@@ -1320,6 +1353,7 @@
+     g_game_get_ucode = desc.rsp.get_rsp_microcode;
+     g_audio_hle = desc.audio_hle;
+     ultramodern::set_async_audio_tasks(desc.audio_async);
++    ultramodern::set_gfx_sp_complete(desc.gfx_sp_complete);
+     g_audio_hle_family = desc.audio_hle_family;
+     recomp3ds::naudio_hle_set_variant(desc.audio_hle_variant);
+     if (g_game_get_ucode != nullptr) {
+@@ -1333,6 +1367,7 @@
+     cfg.error_handling_callbacks = error_callbacks;
+     cfg.threads_callbacks = threads_callbacks;
+     cfg.message_queue_control.requeue_timer = false;
++    cfg.message_queue_control.requeue_sp = desc.requeue_sp;
+ 
+     if (!recomp::is_rom_valid(desc.game_id)) {
+         char rom_path[192];
+@@ -1445,6 +1480,13 @@
+             Thread probe3 = threadCreate([](void*) {}, nullptr, 4096, 0x30, 3, false);
+             fprintf(stderr, "recomp3ds: a thread on core 3: %s\n", probe3 != nullptr ? "created" : "refused");
+             if (probe3 != nullptr) { threadJoin(probe3, UINT64_MAX); threadFree(probe3); g_core3 = true; g_watch_cores |= 0x8; }
++            // P48 [Proton]: the audio task on core 3 when the system lets the application run there
++            // (a .3dsx; a CIA is refused and keeps core 1). Stadium 2: core 1 saturated in battle by
++            // the audio ucode while core 3 sat idle (proton/P48-batalha.md).
++            if (g_core3 && core2 && g_sp_core == 1) {
++                g_sp_core = 3;
++                fprintf(stderr, "recomp3ds: P48: audio task on core 3\n");
++            }
+         }
+         // The renderer's own core-1 helper (the in-between builder) is a
+         // New 3DS's extra: none when core 2 is left out.
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=OpenDSP' '--exclude=GamepadMotionHelpers' a/src/platform/settings_menu.cpp b/src/platform/settings_menu.cpp
+--- a/src/platform/settings_menu.cpp	2026-11-12 00:24:56.000000000 -0400
++++ b/src/platform/settings_menu.cpp	2026-11-22 11:01:42.292658761 -0400
+@@ -344,7 +344,9 @@
+ }
+ 
+ void draw_hint() {
+-    const char* hint = g_open ? "SELECT: close   D-Pad: choose, change" : g_perf_monitor != 0 ? "SELECT: settings" : "";
++    const char* hint = g_open ? "SELECT: close   D-Pad: choose, change"
++                     : recomp3ds::g_select_to_game ? "Tap here: settings   SELECT: game"   // 0104
++                     : g_perf_monitor != 0 ? "SELECT: settings" : "";
+     recomp3ds::screen_printf("\x1b[%d;0H%-40s", kHintRow, hint);
+ }
+ 
+@@ -1066,6 +1068,13 @@
+ 
+ void recomp3ds::settings_menu_redraw() { g_redraw = true; }
+ 
++// -1 none, -2 close, else the page to open on (settings_menu_update carries it out).
++static volatile int g_menu_request = -1;
++void recomp3ds::settings_menu_request_open(MenuPage page) { g_menu_request = page; }
++void recomp3ds::settings_menu_request_close() { g_menu_request = -2; }
++bool recomp3ds::settings_menu_is_open() { return g_open; }
++volatile bool recomp3ds::g_select_to_game = false;   // 0104
++
+ u32 recomp3ds::settings_menu_keys() {
+     return g_open ? (KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT) : 0;
+ }
+@@ -1073,10 +1082,19 @@
+ // Called ~60 times a second from the main thread.
+ void recomp3ds::settings_menu_update() {
+     static u32 prev = 0;
++    if (const int req = g_menu_request; req != -1) {
++        g_menu_request = -1;
++        if (req == -2) { if (g_open) settings_menu_toggle(); }
++        else { if (!g_open) settings_menu_toggle(); set_page(req); }
++    }
+     static u64 next_repeat = 0;
+     static int ticks = 0;
+     // The game scans the pad only while it polls it (not during loads).
+     const PadScan scan = input_scan_main();
++    // P44b/P44c: the game draws the touch screen (Game Pak screen): the pad is
++    // scanned above (that screen reads it), but no menu, HUD or touch pad is
++    // painted over it (that flickered on the console).
++    if (recomp3ds::screen_taken()) { prev = scan.held; return; }
+     const u32 keys = scan.held | autotest_keys();
+     const u64 now = svcGetSystemTick();
+     // The touch screen: the game's HUD there while the menu is closed.
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=OpenDSP' '--exclude=GamepadMotionHelpers' a/src/renderer/rt64_3ds.h b/src/renderer/rt64_3ds.h
+--- a/src/renderer/rt64_3ds.h	2026-11-12 00:24:56.000000000 -0400
++++ b/src/renderer/rt64_3ds.h	2026-11-30 13:49:18.547023421 -0400
+@@ -180,6 +180,9 @@
+     // Games draw full-screen rectangles to x = 319 under a 320-wide scissor;
+     // extended, they cover the width and are stretched over the wide screen.
+     bool fix_rect_lr = false;
++    // keep_4x3: the game's full-width scissor stays the 4:3 frame's (not opened to the wide screen), so
++    // geometry past the frame's edges is clipped as on the N64 (Mischief Makers' scenery tiles).
++    bool keep_4x3 = false;
+     // Scissor edges (G_SETSCISSOR) within this many pixels of the frame's own
+     // edges are taken as the frame's: the scissor then counts as covering the
+     // width, and is opened to the wide screen. Goemon's files 22 and 23 set
+@@ -192,6 +195,23 @@
+     // the wide screen and kept on the screen plane, as full-screen rectangles
+     // are; a texture keeps its texel size (stereo's stretch_tint_quad).
+     bool stretch_tint_quads = false;
++    // A bar at most four pixels wide, untextured, on an edge of the 4:3
++    // frame and as tall as it (Pokemon Stadium 2's camera wipe leaves a
++    // black one at x -1.5..0.5 through the Poke Ball's opening, where the
++    // TV's overscan hid it) is dropped: on the wide screen it showed as a
++    // black line at the margin's edge (stereo's edge_bar).
++    bool drop_edge_bars = false;
++    // Each side of a scissor on that edge of the 4:3 frame opens to the wide
++    // screen's edge, not only a scissor covering the whole frame (Pokemon
++    // Stadium 2's camera wipe splits the frame in two scissors, [0, x] and
++    // [x, 320]: neither opened, and the margins showed the clear colour).
++    bool scissor_edges_wide = false;
++    // A fill rectangle (G_FILLRECT) whose side lies on the 4:3 frame's left
++    // or right edge has that side moved to the wide screen's edge: Pokemon
++    // Stadium 2's iris closes as four black fill rectangles, one per
++    // quarter of the frame, which on the TV covered the screen; on the wide
++    // screen they left the margins showing the field (a black square).
++    bool widen_edge_fills = false;
+     // Plain-origin rectangles of one run of rectangles (no triangles between
+     // them, one colour image) that share their rows (uly, lry) and together
+     // reach both edges of the frame are stretched over the wide screen like
+@@ -298,6 +318,18 @@
+     // every frame) clears the eyes to its colour instead of drawing it: one
+     // full screen of fragments less per eye, the same pixels.
+     bool fill_clear = false;
++    // keep_unfilled: a frame that does not start with a full-screen fill
++    // keeps the eyes' colour from the frame before (only depth is cleared),
++    // as the N64's framebuffer keeps it: for games that draw a menu's
++    // background once and then redraw only what changes (Pokemon Stadium 2's
++    // team selection). Off: every frame starts from a cleared screen.
++    bool keep_unfilled = false;
++    // full_width_on_screen: a colour image as wide as the frame is a
++    // framebuffer even before the VI has shown it (Pokemon Stadium 2 starts
++    // three new 320-wide ones at its battle; drawn off screen, their first
++    // frames were lost and the old 640x480 picture stayed). Off: unknown
++    // images are off screen once two framebuffers are known.
++    bool full_width_on_screen = false;
+     // double_eyes (gpu_double_eyes), with frame_interpolation: the
+     // in-between frames get eye targets of their own (two more 240x400
+     // colour + depth buffers: 1125 KB of VRAM at RGBA8/D16, taken last and
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=OpenDSP' '--exclude=GamepadMotionHelpers' a/src/renderer/rt64_3ds_context.cpp b/src/renderer/rt64_3ds_context.cpp
+--- a/src/renderer/rt64_3ds_context.cpp	2026-11-12 00:24:56.000000000 -0400
++++ b/src/renderer/rt64_3ds_context.cpp	2026-11-30 13:49:18.551488941 -0400
+@@ -27,6 +27,9 @@
+ #include "rt64_3ds_stereo.h"
+ #include "rt64_3ds_shbin.h"
+ #include "ultramodern/extensions.h"
++// D66 v2 [Proton]: svcGetSystemTick of the last GB Tower task (s2-3ds main_3ds.cpp). Weak: a game without it (Banjo)
++// sees a null address and the VI blit keeps its old rule.
++extern "C" uint64_t s2_gb_task_tick_now() __attribute__((weak));   // 0106 [Proton]: s2-3ds main_3ds.cpp
+ 
+ extern "C" void C3Di_UpdateContext(void);
+ // citro3d's own frame split (internal, exported): closes the commands
+@@ -34,6 +37,16 @@
+ extern "C" bool C3Di_SplitFrame(u32** pBuf, u32* pSize);
+ extern "C" void C3Di_RenderQueueWaitDone(void);   // citro3d (internal, exported): waits out every frame queued
+ 
++// P19 (temporary diagnostics): gfx tasks since the last stats line, by what
++// became of them: received (send_dl), Drawn, NotDrawn, PassedOver
++// (tell_parsed). Taken and zeroed by the platform's once-a-second report.
++namespace rt64_3ds {
++std::atomic<uint32_t> p19_counts[4];
++void p19_take(uint32_t out[4]) {
++    for (int i = 0; i < 4; i++) out[i] = p19_counts[i].exchange(0, std::memory_order_relaxed);
++}
++}
++
+ namespace {
+ 
+ constexpr uint32_t kVboVerts = 65536;
+@@ -455,7 +468,82 @@
+     bool update_config(const ultramodern::renderer::GraphicsConfig&, const ultramodern::renderer::GraphicsConfig&) override { return true; }
+     void enable_instant_present() override {}
+     void send_dummy_workload(uint32_t fb_address) { (void)fb_address; }
+-    void update_screen() override {}
++    // 0093 [Proton] (P53, GB Tower): a frame with NO display list (the GB Tower's gbTowerS2C/S2B microcode writes the
++    // framebuffer and the game swaps it with osViSwapBuffer) was never shown. Once no list has arrived for 3 VIs, put
++    // rdram[VI_ORIGIN] straight into the top screen's framebuffer. Frames with lists never take this path.
++    void update_screen() override {
++        if (list_seq_ != vi_last_seq_) { vi_last_seq_ = list_seq_; vi_idle_ = 0; vi_list_tick_ = svcGetSystemTick(); return; }
++        // 0105 [Claude]: only in the GB Tower (its microcode ran after the last list). Elsewhere a stretch with no
++        // list is a load screen, and its framebuffer is junk (white streaks, a coloured strip, an orange line).
++        if (s2_gb_task_tick_now == nullptr || s2_gb_task_tick_now() <= vi_list_tick_) return;   // 0106
++        if (!ok_ || g_quitting || g_paused || gpu_away()) return;
++        if (++vi_idle_ < 3) return;
++        present_vi_framebuffer();
++    }
++    uint32_t vi_last_seq_ = 0, vi_idle_ = 0, vi_blits_ = 0;
++    uint64_t vi_list_tick_ = 0;   // 0105: svcGetSystemTick when update_screen last saw a new list
++    uint32_t d66_origin_[2] = {}, d66_hash_[2] = {}, d66_held_ = 0; bool d66_good_ = false;   // D66 v2 [Proton]
++    void present_vi_framebuffer() {
++        const ultramodern::renderer::ViRegs* vi = ultramodern::renderer::get_vi_regs();
++        const uint32_t type = vi->VI_STATUS_REG & 3u, origin = vi->VI_ORIGIN_REG & 0x00FFFFFFu, width = vi->VI_WIDTH_REG & 0xFFFu;
++        if (type < 2 || width == 0 || width > 640 || origin == 0 || origin >= 0x00800000u) return;
++        const int bpp_src = type == 3 ? 4 : 2;
++        const int src_w = (int)width, step = src_w > 320 ? 2 : 1;          // 640 wide: every other pixel and line
++        // D66 v2 [Proton]: the GB Tower's menus (GB task stopped for over 200 ms) are written by the game's CPU into the
++        // alternating framebuffers over a few frames; on the console the blit caught one half redrawn (the Quit menu's
++        // selected 'Yes' missing). There, show an origin only once it reads the same as on its previous visit, else keep
++        // the last good image. While the GB game runs, every frame changes: blit as ever.
++        if (s2_gb_task_tick_now != nullptr && s2_gb_task_tick_now() != 0 && svcGetSystemTick() - s2_gb_task_tick_now() > SYSCLOCK_ARM11 / 5) {   // 0106
++            uint32_t h = 2166136261u;
++            const uint32_t bytes = (uint32_t)src_w * 240u * (uint32_t)bpp_src;
++            for (uint32_t i = 0; i < bytes; i += 4) h = (h ^ *(const uint32_t*)(rdram_ + ((origin + i) & 0x00FFFFFCu))) * 16777619u;
++            const int k = d66_origin_[0] == origin ? 0 : d66_origin_[1] == origin ? 1 : (d66_origin_[0] = d66_origin_[1], d66_hash_[0] = d66_hash_[1], 1);
++            if (d66_origin_[k] != origin || d66_hash_[k] != h) {
++                d66_origin_[k] = origin; d66_hash_[k] = h;
++                if (d66_good_) { if (d66_held_++ < 3) fprintf(stderr, "rt64-3ds: D66 VI blit held (origin %06lx still changing)\n", (unsigned long)origin); return; }
++            }
++        }
++        const int out_w = src_w / step, out_h = 240;
++        const int x0 = (400 - out_w) / 2;
++        const GSPGPU_FramebufferFormat fmt = gfxGetScreenFormat(GFX_TOP);
++        const int bpp = (int)gspGetBytesPerPixel(fmt);
++        const int eyes = gfxIs3D() ? 2 : 1;
++        for (int e = 0; e < eyes; e++) {
++            u16 fw = 0, fh = 0;
++            u8* fb = gfxGetFramebuffer(GFX_TOP, e ? GFX_RIGHT : GFX_LEFT, &fw, &fh);   // 240 rows per column, 400 columns
++            if (fb == nullptr || fw != 240 || fh < 400) continue;
++            for (int x = 0; x < 400; x++) {
++                const int sx = x - x0;
++                u8* col = fb + (size_t)x * 240 * bpp;
++                for (int y = 0; y < 240; y++) {
++                    uint32_t r = 0, g = 0, b = 0;
++                    if (sx >= 0 && sx < out_w && y < out_h) {
++                        const uint32_t a = origin + (uint32_t)(((y * step) * src_w + sx * step) * bpp_src);
++                        if (bpp_src == 2) {
++                            const uint16_t p = *(const uint16_t*)(rdram_ + ((a ^ 2u) & 0x00FFFFFEu));   // MEM_H byte order
++                            r = ((p >> 11) & 31u) << 3; g = ((p >> 6) & 31u) << 3; b = ((p >> 1) & 31u) << 3;
++                        } else {
++                            const uint32_t p = *(const uint32_t*)(rdram_ + (a & 0x00FFFFFCu));
++                            r = p >> 24; g = (p >> 16) & 255u; b = (p >> 8) & 255u;
++                        }
++                    }
++                    u8* d = col + (size_t)(239 - y) * bpp;
++                    switch (fmt) {
++                    case GSP_RGBA8_OES: d[0] = 255; d[1] = (u8)b; d[2] = (u8)g; d[3] = (u8)r; break;
++                    case GSP_BGR8_OES: d[0] = (u8)b; d[1] = (u8)g; d[2] = (u8)r; break;
++                    case GSP_RGB565_OES: { const u16 v = (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)); d[0] = (u8)v; d[1] = (u8)(v >> 8); break; }
++                    default: { const u16 v = (u16)(((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | 1u); d[0] = (u8)v; d[1] = (u8)(v >> 8); break; }
++                    }
++                }
++            }
++        }
++        gfxFlushBuffers();
++        gfxScreenSwapBuffers(GFX_TOP, eyes == 2);
++        d66_good_ = true;   // D66 v2 [Proton]
++        if (vi_blits_++ < 3)
++            fprintf(stderr, "rt64-3ds: 0093 VI blit (no list for %lu VIs): origin %06lx width %lu type %lu fmt %d eyes %d\n",
++                    (unsigned long)vi_idle_, (unsigned long)origin, (unsigned long)width, (unsigned long)type, (int)fmt, eyes);
++    }
+     // Runs on the gfx thread when the runtime quits: let the GPU finish what
+     // it was given and give citro3d's hooks and queues back before the
+     // process closes (C3D_Fini waits for the render queue).
+@@ -474,6 +562,7 @@
+     float get_resolution_scale() const override { return 1.0f; }
+ 
+     void send_dl(const OSTask* task) override {
++        rt64_3ds::p19_counts[0].fetch_add(1, std::memory_order_relaxed);   // P19: received, before any early return
+         if (!ok_ || g_quitting) return;
+         // Hold the game while the GPU is away (it would only run ahead unseen)
+         // or a prompt has it paused.
+@@ -796,6 +885,10 @@
+             g_stats.late_frames = (int)late_;
+             g_stats.max_gap_ms = max_gap_;
+             late_ = 0;
++            if (rtt_failed_ || rtt_sampled_missing_ || rtt_freed_)
++                fprintf(stderr, "rt64-3ds: rtt this second: %u failed, %u draws sampled a missing one, %u freed idle; VRAM free %u KB\n",
++                        (unsigned)rtt_failed_, (unsigned)rtt_sampled_missing_, (unsigned)rtt_freed_, (unsigned)(vramSpaceFree() / 1024));
++            rtt_failed_ = rtt_sampled_missing_ = rtt_freed_ = 0;
+             max_gap_ = 0;
+             // Times per list drawn (the frame cap's passed-over lists apart).
+             const uint32_t drawn = dl_count_ - passed_count_;
+@@ -1144,6 +1237,8 @@
+         return present ? ReadOutcome::Drawn : ReadOutcome::NotDrawn;
+     }
+     void tell_parsed(uint32_t data_ptr, ReadOutcome read) {
++        // P19: 1 Drawn, 2 NotDrawn, 3 PassedOver (both read paths end here).
++        rt64_3ds::p19_counts[read == ReadOutcome::Drawn ? 1 : read == ReadOutcome::NotDrawn ? 2 : 3].fetch_add(1, std::memory_order_relaxed);
+         ultramodern::extensions::on_displaylist_parsed(data_ptr);
+         // RenderDesc::early_drawn: and drawn, so a game that waits for that
+         // before its next frame does not wait for the screen below too. With
+@@ -1387,6 +1482,12 @@
+             flush_dcache(white_.data, 8 * 8 * 2);
+             C3D_TexSetFilter(&white_, GPU_NEAREST, GPU_NEAREST);
+         }
++        // D40 (nexus): its transparent black twin, for fill rects sampling TEXEL0.
++        if (C3D_TexInit(&clear_, 8, 8, GPU_RGBA5551)) {
++            memset(clear_.data, 0, 8 * 8 * 2);
++            flush_dcache(clear_.data, 8 * 8 * 2);
++            C3D_TexSetFilter(&clear_, GPU_NEAREST, GPU_NEAREST);
++        }
+ 
+         // The snapshot texture: the 240x400 colour buffer copied whole into
+         // a 256x512 RGBA8 texture (same tiling, rows padded), for the game's
+@@ -1466,6 +1567,7 @@
+             }
+             interp_.set_gbi(desc.gbi);
+             interp_.set_render_to_texture(desc.render_to_texture);
++            interp_.set_full_width_on_screen(desc.full_width_on_screen);
+             interp_.set_sample_drawn_frame(desc.sample_drawn_frame);
+             interp_.set_primary_world_instance(desc.primary_world_instance);
+             interp_.set_unify_world_depth(desc.unify_world_depth);
+@@ -1663,8 +1765,13 @@
+         // rectangle becomes the eyes' clear value, and is not drawn.
+         u32 clear_value = eye_clear_;
+         const int fill_skip = (!offscreen_frame && fill_clear_) ? leading_fill(sfd, &clear_value) : -1;
++        // RenderDesc::keep_unfilled: no leading full-screen fill, keep the colour.
++        u32 unused_value = 0;
++        const C3D_ClearBits eye_clear_bits = (!rt64_3ds::render_desc().keep_unfilled || fill_skip >= 0
++            || (!fill_clear_ && leading_fill(sfd, &unused_value) >= 0)) ? C3D_CLEAR_ALL : C3D_CLEAR_DEPTH;
+         if (!offscreen_frame) {
+-            clear_target(cur_eye_[0], C3D_CLEAR_ALL, clear_value);
++            clear_target(cur_eye_[0], eye_clear_bits, clear_value);
++            if (!(eye_clear_bits & C3D_CLEAR_COLOR)) clear_margins(cur_eye_[0]);   // M1 [Proton]
+             draw_on(cur_eye_[0]);
+         }
+         cur_target_ = offscreen_frame ? -2 : -1;
+@@ -1726,7 +1833,8 @@
+         if (pass == 1) {
+             // The right eye: same records, same state, the other shift.
+             tl_split = svcGetSystemTick();
+-            clear_target(cur_eye_[1], C3D_CLEAR_ALL, clear_value);
++            clear_target(cur_eye_[1], eye_clear_bits, clear_value);
++            if (!(eye_clear_bits & C3D_CLEAR_COLOR)) clear_margins(cur_eye_[1]);   // M1 [Proton]
+             draw_on(cur_eye_[1]);
+             cur_target_ = -1;
+             frame_viewport_ = false;
+@@ -2918,6 +3026,7 @@
+     // beats a random number: a stipple of the alpha's density (Goemon's lists
+     // set it) that the alpha test alone (alpha > 0) drew solid; blending by
+     // alpha is its average, at a blend's cost.
++    uint32_t depth_only_log_ = 0;   // 0107
+     static bool draw_blends(const rt64_3ds::DrawRecord& d) {
+         const uint32_t l = d.othermode_l, cyc = (d.othermode_h >> 20) & 3;
+         if ((l & 3) == 3) return true;
+@@ -2926,6 +3035,16 @@
+         const uint32_t b2 = (cyc == 1) ? ((l >> 16) & 3) : ((l >> 18) & 3);
+         return force_bl && m2 == 1 && (b2 == 0 || b2 == 1);
+     }
++    // 0107 [Claude]: force blend with P*0 + MEM*1 leaves the framebuffer's colour: a depth-only draw (the
++    // S2's rock moves mask the ground with it). Drawn with the colour write off.
++    static bool draw_depth_only(const rt64_3ds::DrawRecord& d) {
++        const uint32_t l = d.othermode_l, cyc = (d.othermode_h >> 20) & 3;
++        if ((l & 0x4000) == 0 || (l & 3) == 3 || (l & 0x40) == 0) return false;   // 0107b: no IMAGE_READ, MEM reads 0
++        const uint32_t a2 = (cyc == 1) ? ((l >> 24) & 3) : ((l >> 26) & 3);
++        const uint32_t m2 = (cyc == 1) ? ((l >> 20) & 3) : ((l >> 22) & 3);
++        const uint32_t b2 = (cyc == 1) ? ((l >> 16) & 3) : ((l >> 18) & 3);
++        return a2 == 3 && m2 == 1 && b2 == 2;
++    }
+ 
+     // fallbacks: counts the draws whose combiner is inexact (null: don't).
+     void apply_state(const rt64_3ds::DrawRecord& d, size_t index, int* fallbacks) {
+@@ -2960,7 +3079,19 @@
+             else if (d.tex[t].valid && d.tex[t].rtt >= 0) {
+                 // An off-screen image drawn on the GPU (this frame or earlier).
+                 RttTarget& rt = rtt_[d.tex[t].rtt];
+-                if (rt.rt != nullptr) {
++                if (rt.rt == nullptr && clear_.data != nullptr) {
++                    // D50 (nexus): an image whose target got no VRAM samples
++                    // transparent, not white_ (the console's white screens:
++                    // the 320-wide effect image of the transitions).
++                    if (last_tex_[t] != &clear_) {
++                        C3D_TexBind(t, &clear_);
++                        last_tex_[t] = &clear_; last_tex_param_[t] = 0xFFFFFFFFu;
++                    }
++                    rtt_sampled_missing_++;
++                    bound = true;
++                }
++                else if (rt.rt != nullptr) {
++                    rt.used_frame = frames_;
+                     if (&rt.tex != last_tex_[t]) {
+                         C3D_TexBind(t, &rt.tex);
+                         last_tex_[t] = &rt.tex; last_tex_param_[t] = 0xFFFFFFFEu;
+@@ -2990,9 +3121,14 @@
+                     bound = true;
+                 }
+             }
+-            if (!bound && last_tex_[t] != &white_) {
+-                C3D_TexBind(t, &white_);
+-                last_tex_[t] = &white_; last_tex_param_[t] = 0xFFFFFFFFu;
++            // D40 (nexus): a fill rect drawn in 1/2-cycle mode with no texture
++            // loaded samples TEXEL0 as 0 (dl_test's reference does; Stadium 2's
++            // battle panels' borders are TEXEL0*PRIM rects, invisible on the N64
++            // and solid white with white_).
++            C3D_Tex* none = (!d.tex[t].valid && d.kind == rt64_3ds::DrawRecord::FillRect && clear_.data != nullptr) ? &clear_ : &white_;
++            if (!bound && last_tex_[t] != none) {
++                C3D_TexBind(t, none);
++                last_tex_[t] = none; last_tex_param_[t] = 0xFFFFFFFFu;
+             }
+         }
+         if (us != last_us_ || vs != last_vs_) {
+@@ -3086,6 +3222,10 @@
+         // what copy-mode alpha compares test (the eye's alpha is whatever
+         // the combiner put out).
+         if (frame_viewport_) wmask = (GPU_WRITEMASK)(wmask & ~GPU_WRITE_ALPHA);
++        if (draw_depth_only(d)) {   // 0107
++            wmask = (GPU_WRITEMASK)(wmask & GPU_WRITE_DEPTH);
++            if (++depth_only_log_ <= 3) fprintf(stderr, "rt64-3ds: 0107 depth-only draw (oml %08lx)\n", (unsigned long)l);
++        }
+         // Strictly nearer, as RT64 has it (LESS; nearer is larger here): a
+         // surface drawn again exactly over itself loses. DK64's Galleon gold
+         // stacks draw each top twice, textured and then untextured on the
+@@ -3136,7 +3276,12 @@
+         if (no_scissor) { x0 = 0; y0 = 0; x1 = 400; y1 = 240; }
+         // The original game's own full-width scissor is stretched to the wide
+         // screen: the patched projection already fills it.
+-        if (d.scissor[0] <= 0 && d.scissor[2] >= geo_.w) { x0 = 0; x1 = 400; }
++        if (rt64_3ds::render_desc().keep_4x3) { /* keep_4x3: the frame's own edges */ }
++        else if (d.scissor[0] <= 0 && d.scissor[2] >= geo_.w) { x0 = 0; x1 = 400; }
++        else if (rt64_3ds::render_desc().scissor_edges_wide) {   // D61 (nexus)
++            if (d.scissor[0] <= 0) x0 = 0;
++            if (d.scissor[2] >= geo_.w) x1 = 400;
++        }
+         if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0; if (x1 > 400) x1 = 400; if (y1 > 240) y1 = 240;
+         // Mtx_OrthoTilt maps screen y = 0 to framebuffer x = 240 and the
+         // screen's left edge to framebuffer y = 400: both axes run backwards.
+@@ -3852,6 +3997,45 @@
+                 if (frame_.draws[i].screen == 0 && rt64_3ds::stretch_tint_quad(frame_.draws[i], frame_.verts.data(), geo_)) tint_[i] = 1;
+             }
+         }
++        // RenderDesc::drop_edge_bars (D52g, nexus): the bar's vertices
++        // collapse onto its first, so its triangles cover no pixel.
++        if (desc.drop_edge_bars) {
++            rt64_3ds::Vtx3ds* vs = frame_.verts.data();
++            for (size_t i = 0; i < frame_.draws.size(); i++) {
++                const rt64_3ds::DrawRecord& d = frame_.draws[i];
++                if (!rt64_3ds::edge_bar(d, vs, geo_)) continue;
++                if (rt64_3ds::seam_bar(d, vs, geo_))   // D64: count them (only the wipe should)
++                    fprintf(stderr, "rt64-3ds: D64 seam bar dropped, draw %u at x %.1f\n", (unsigned)i, vs[d.first].x / vs[d.first].w);
++                else if (rt64_3ds::seam_hbar(d, vs, geo_))   // D65 [Nexus]: the split's horizontal bar
++                    fprintf(stderr, "rt64-3ds: D65 seam hbar dropped, draw %u at y %.1f\n", (unsigned)i, vs[d.first].y / vs[d.first].w);
++                for (uint32_t k = d.first + 1; k < d.first + d.count; k++) vs[k] = vs[d.first];
++            }
++        }
++        // RenderDesc::widen_edge_fills (D63, nexus): a fill rectangle's side on
++        // the frame's edge goes to the wide screen's edge (one pixel past it).
++        if (desc.widen_edge_fills) {
++            rt64_3ds::Vtx3ds* vs = frame_.verts.data();
++            const float fw = (float)geo_.w, lo = -geo_.x0 - 1.0f, hi = fw + geo_.x0 + 1.0f;
++            for (size_t i = 0; i < frame_.draws.size(); i++) {
++                const rt64_3ds::DrawRecord& d = frame_.draws[i];
++                if (d.kind != rt64_3ds::DrawRecord::FillRect || d.screen != 0 || d.rtt >= 0 || d.count == 0) continue;
++                float x0 = 1e9f, x1 = -1e9f;
++                bool ok = true;
++                for (uint32_t k = d.first; k < d.first + d.count; k++) {
++                    if (!(vs[k].w > 0.0f)) { ok = false; break; }
++                    const float x = vs[k].x / vs[k].w;
++                    x0 = std::min(x0, x); x1 = std::max(x1, x);
++                }
++                if (!ok) continue;
++                const bool left = x0 <= 0.5f && x0 > lo + 0.5f, right = x1 >= fw - 0.5f && x1 < hi - 0.5f;
++                if (!left && !right) continue;
++                for (uint32_t k = d.first; k < d.first + d.count; k++) {
++                    const float x = vs[k].x / vs[k].w;
++                    if (left && std::fabs(x - x0) <= 0.5f) vs[k].x = lo * vs[k].w;
++                    else if (right && std::fabs(x - x1) <= 0.5f) vs[k].x = hi * vs[k].w;
++                }
++            }
++        }
+         if (!sf.on) return;
+         const rt64_3ds::Vtx3ds* verts = frame_.verts.data();
+         // RenderDesc::infinity_rect_cover_zoom. The vertices are recorded
+@@ -4005,6 +4189,8 @@
+             read_geo_ = rt64_3ds::ScreenGeometry::make(fs.w, fs.h, desc.display_aspect);
+             interp_.set_screen(read_geo_);
+             fprintf(stderr, "rt64-3ds: VI width %u: lists read at %dx%d from here\n", width, read_geo_.w, read_geo_.h);
++            // dbg_frame_trace_from = 1: trace from each VI width change instead (frame numbers vary run to run).
++            if (rt64_3ds::settings().dbg_frame_trace_from == 1) frame_trace_first_ = (int)frames_;
+             return;
+         }
+         if (width != vi_width_logged_) {
+@@ -4077,10 +4263,19 @@
+         uint16_t w = 0, h = 0;
+         C3D_Mtx proj{};
+         uint32_t clear_frame = ~0u;
++        uint32_t fail_frame = ~0u;     // D45: the frame its creation failed in (no retry per draw)
++        uint32_t used_frame = 0;       // D50: the last frame that drew into it or sampled it
+     };
+     RttTarget rtt_[rt64_3ds::kMaxRtt];
++    static constexpr u32 kRttDepthBytes = 512u * 512u * 2u;   // 0108: the shared depth (D16)
++    void* rtt_depth_ = nullptr;
++    int rtt_depth_owner_ = -1;                   // 0108: the target whose depth it holds
++    uint32_t rtt_depth_reclears_ = 0;
++    uint32_t rtt_depth_splits_ = 0;              // 0108b
+     uint32_t rtt_room_frame_ = ~0u - 8;          // the texture cache last gave VRAM back for a target
+     uint32_t rtt_no_vram_ = 0;                   // targets refused for VRAM, for the log's first lines
++    uint32_t rtt_failed_ = 0, rtt_sampled_missing_ = 0, rtt_freed_ = 0;   // D50: this second's
++    bool rtt_pressure_ = false;                  // D36c: a target failed for VRAM since the last frame start
+     int cur_target_ = -1;                        // the RTT slot drawn into, -1 = the eye
+     RttTarget* ensure_rtt(int i) {
+         const rt64_3ds::RttImage& img = frame_.rtts[i];
+@@ -4090,23 +4285,49 @@
+             // the GPU may still read it): retire it until the next frame start.
+             if (t.rt != nullptr) { retired_rtt_.push_back({ t.rt, t.tex }); t.rt = nullptr; }
+             if (img.pot_w == 0 || img.pot_h == 0) return nullptr;
++            // D45 (nexus): bind_target is asked once per draw into the image;
++            // a target that failed this frame is not tried again (each try
++            // asked VRAM again and logged: 37 lines on the console's VS).
++            if (t.fail_frame == frames_) return nullptr;
+             // Short of VRAM (textures took it): the texture cache gives some
+             // back (free three frames on) and keeps it free; again every four
+             // frames the target still fails.
+-            const uint32_t need = (uint32_t)img.pot_w * img.pot_h * 8;   // RGBA8 + D24S8
+-            if (!C3D_TexInitVRAM(&t.tex, img.pot_w, img.pot_h, GPU_RGBA8)) {
++            const uint32_t need = (uint32_t)img.pot_w * img.pot_h * 4;   // RGBA5551 + D16 (D36d)
++            // D42 (nexus): short of VRAM for RGBA8 + D24S8 (a 512x512 target is
++            // 2 MB; Stadium 2's VS screen on the console had 1464 KB), the
++            // N64's own 16-bit colour and depth: RGBA5551 + D16, half the size.
++            bool made = false;
++            for (int half = 0; half < 2 && !made; half++) {
++                // D36d (nexus): the N64's colour images here are 16-bit (RGBA5551)
++                // and its depth 16-bit: every render texture at 4 bytes a pixel
++                // (Stadium 2's ten 128x512 cup labels took 5 MB at RGBA8 + D24S8,
++                // and those that failed left the labels out). RGBA8 only if 16
++                // bits fail to allocate (they would not fit either).
++                if (!C3D_TexInitVRAM(&t.tex, img.pot_w, img.pot_h, half ? GPU_RGBA8 : GPU_RGBA5551)) continue;
++                // 0108 [Claude]: one D16 depth for every render texture (the targets stay alive; depth is only
++                // needed while one is drawn). Allocated at the first target; a larger target keeps its own.
++                if (rtt_depth_ == nullptr) {
++                    rtt_depth_ = vramAlloc(kRttDepthBytes);
++                    fprintf(stderr, "rt64-3ds: 0108 shared render texture depth %s (%u KB)\n", rtt_depth_ ? "ok" : "failed", (unsigned)(kRttDepthBytes / 1024));
++                }
++                if (rtt_depth_ != nullptr && (u32)img.pot_w * img.pot_h * 2u <= kRttDepthBytes) {
++                    t.rt = C3D_RenderTargetCreateFromTex(&t.tex, GPU_TEXFACE_2D, 0, C3D_DEPTHTYPE(-1));
++                    if (t.rt != nullptr) C3D_FrameBufDepth(&t.rt->frameBuf, rtt_depth_, GPU_RB_DEPTH16);
++                }
++                else t.rt = C3D_RenderTargetCreateFromTex(&t.tex, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH16);
++                if (t.rt == nullptr) { C3D_TexDelete(&t.tex); continue; }
++                made = true;
++                if (half) fprintf(stderr, "rt64-3ds: render texture %d at RGBA8 + D16\n", i);
++            }
++            if (!made) {
++                t.fail_frame = frames_;
++                rtt_failed_++;
++                rtt_pressure_ = true;   // D36c
+                 if (frames_ - rtt_room_frame_ >= 4) { textures_.make_vram_room(need); rtt_room_frame_ = frames_; }
+                 if (++rtt_no_vram_ <= 5 || (rtt_no_vram_ & 255) == 0)
+                     fprintf(stderr, "rt64-3ds: no VRAM for a %ux%u render texture (%u times)\n", (unsigned)img.pot_w, (unsigned)img.pot_h, (unsigned)rtt_no_vram_);
+                 return nullptr;
+             }
+-            t.rt = C3D_RenderTargetCreateFromTex(&t.tex, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
+-            if (t.rt == nullptr) {
+-                C3D_TexDelete(&t.tex);
+-                if (frames_ - rtt_room_frame_ >= 4) { textures_.make_vram_room(need); rtt_room_frame_ = frames_; }
+-                fprintf(stderr, "rt64-3ds: render target for a %ux%u texture failed\n", (unsigned)img.pot_w, (unsigned)img.pot_h);
+-                return nullptr;
+-            }
+             t.w = img.pot_w; t.h = img.pot_h;
+             C3D_TexSetFilter(&t.tex, GPU_LINEAR, GPU_LINEAR);
+             C3D_TexSetWrap(&t.tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+@@ -4122,9 +4343,14 @@
+             if (logged < 60) { logged++; fprintf(stderr, "rt64-3ds: frame %u draws into render texture %d\n", frames_, i); }
+             // First draw into it this frame: a fresh depth buffer (the
+             // colour is the game's own fill).
++            // 0108b: a clear goes ahead of the commands since the last split; the shared depth may hold another
++            // target's pending draws: send those first.
++            if (rtt_depth_ != nullptr && t.rt->frameBuf.depthBuf == rtt_depth_ && rtt_depth_owner_ != i) { frame_split(); rtt_depth_splits_++; }
+             clear_target(t.rt, C3D_CLEAR_ALL, 0x000000FF);
+             t.clear_frame = frames_;
++            rtt_depth_owner_ = i;   // 0108
+         }
++        t.used_frame = frames_;
+         return &t;
+     }
+     struct RetiredRtt { C3D_RenderTarget* rt; C3D_Tex tex; };
+@@ -4132,6 +4358,34 @@
+     // Out of the frame, just before C3D_FrameBegin (which would wait for the
+     // GPU anyway): render targets ensure_rtt replaced.
+     void retire_rtt_targets() {
++        // D36c (nexus): with kMaxRtt 8 the menus' images (four 128x512
++        // labels, 512 KB each) stay alive into the battle, where round robin
++        // over 4 slots used to replace them. When a target failed for VRAM,
++        // the least recently used one idle for kRttIdle frames goes, one per
++        // frame (the labels first; the portraits, sampled every frame, stay).
++        // Never without a failure: freeing idle targets always blacked out
++        // the portraits on the console (D50).
++        if (rtt_pressure_) {
++            rtt_pressure_ = false;
++            static constexpr uint32_t kRttIdle = 90;
++            int lru = -1;
++            for (int i = 0; i < rt64_3ds::kMaxRtt; i++) {
++                const RttTarget& t = rtt_[i];
++                if (t.rt == nullptr || frames_ - t.used_frame < kRttIdle) continue;
++                if (lru < 0 || t.used_frame < rtt_[lru].used_frame) lru = i;
++            }
++            if (lru >= 0) {
++                RttTarget& t = rtt_[lru];
++                retired_rtt_.push_back({ t.rt, t.tex });
++                t.rt = nullptr; t.w = t.h = 0;
++                t.fail_frame = ~0u;   // the failed target may be retried now
++                rtt_freed_++;
++            }
++        }
++        // D50b (nexus): no release of idle targets. On the console (console-4
++        // log) they failed twice, while releasing the idle ones blacked out
++        // the VS and battle portraits, which the game samples long after
++        // drawing them (8948 samples of a released target).
+         for (RetiredRtt& r : retired_rtt_) { C3D_RenderTargetDelete(r.rt); C3D_TexDelete(&r.tex); }
+         retired_rtt_.clear();
+     }
+@@ -4153,6 +4407,13 @@
+         if (tgt >= 0) {
+             RttTarget* t = ensure_rtt(tgt);
+             if (t == nullptr) return false;
++            // 0108: the shared depth holds another target's: start this one's afresh.
++            if (rtt_depth_ != nullptr && t->rt->frameBuf.depthBuf == rtt_depth_ && rtt_depth_owner_ != tgt) {
++                frame_split(); rtt_depth_splits_++;   // 0108b
++                clear_target(t->rt, C3D_CLEAR_DEPTH, 0);
++                rtt_depth_owner_ = tgt;
++                if (++rtt_depth_reclears_ <= 3) fprintf(stderr, "rt64-3ds: 0108 depth cleared again for render texture %d (frame %u)\n", tgt, frames_);
++            }
+             draw_on(t->rt);
+             C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, u_xform_, &t->proj);
+         }
+@@ -4323,6 +4584,19 @@
+         u32 words = 0;
+         if (C3Di_SplitFrame(&list, &words)) push_op(DeferredOp{ list, words, nullptr, C3D_CLEAR_ALL, 0 });
+     }
++    // M1 [Proton]: RenderDesc::keep_unfilled keeps an eye's colour from frame to frame; the margins beside a frame the game
++    // draws only inside (Pokemon Stadium 2's Mini-Game menu, 320 wide on the 400-wide screen) were never drawn and showed
++    // what the VRAM held (junk on the console). Black them, the screen columns left and right of the frame, before the
++    // frame's draws (a game drawing there still draws over them). A screen column is 240 pixels, contiguous; whole tiles only.
++    void clear_margins(C3D_RenderTarget* t) {
++        const int m = (int)(geo_.x0 * geo_.scale_x + 0.5f);
++        if (t == nullptr || m <= 0 || m > 192 || (m & 7) != 0) return;
++        const u32 col = 240u * (color16_ ? 2u : 4u), bytes = (u32)m * col;
++        u8* const c = (u8*)t->frameBuf.colorBuf;
++        GxOp fill{ GxOp::Fill, nullptr, c, 0, 0, bytes, 0 };
++        fill.dst2 = c + (u32)(400 - m) * col; fill.size2 = bytes;
++        queue_gx(fill);
++    }
+     void clear_target(C3D_RenderTarget* t, C3D_ClearBits bits, u32 color) {
+         if (!deferring_) { C3D_RenderTargetClear(t, bits, color, 0); return; }
+         // As citro3d queues a clear in a frame: at once, ahead of the
+@@ -4880,6 +5154,7 @@
+     uint8_t* capture_copy_ = nullptr;
+     OSTask capture_task_{};
+     C3D_Tex white_{};
++    C3D_Tex clear_{};     // D40: transparent 8x8, see apply_state
+     C3D_Tex snapshot_[rt64_3ds::kMaxSnapshots]{};
+     int last_snap_slot_ = 0;                // the slot copy_snapshot_to last filled (verify_snapshot)
+     uint32_t snapshots_ = 0;
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=OpenDSP' '--exclude=GamepadMotionHelpers' a/src/renderer/rt64_3ds_dl.cpp b/src/renderer/rt64_3ds_dl.cpp
+--- a/src/renderer/rt64_3ds_dl.cpp	2026-11-12 00:24:56.000000000 -0400
++++ b/src/renderer/rt64_3ds_dl.cpp	2026-11-30 08:59:52.809403600 -0400
+@@ -1262,7 +1262,7 @@
+     // The VI origin register's values (note_vi_origin): a framebuffer plus
+     // the mode's field offset (a line or two), so a colour image that short
+     // distance below one is that framebuffer.
+-    uint32_t vi_origins[4] = {};
++    uint32_t vi_origins[16] = {};   // f45v6 [Nexus]: was 4; the console notes 6+ origins and evicted live framebuffers
+     int vi_origin_next = 0;
+     static constexpr uint32_t kOriginSlack = 0x1000;
+     bool is_vi_origin_fb(uint32_t a) const {
+@@ -1299,9 +1299,20 @@
+     // is neither a presented framebuffer nor the depth buffer is drawn into
+     // a GPU texture of its own, which later loads from that image sample.
+     bool rtt_enabled = false;
++    bool full_width_on_screen = false;     // RenderDesc::full_width_on_screen
+     RttImage rtt_images[kMaxRtt];
+     uint32_t rtt_list[kMaxRtt] = {};    // the list (list_seq) that last drew into each image
+     int rtt_count = 0, rtt_next = 0;
++    uint32_t rtt_used[kMaxRtt] = {};    // D59: the list (list_seq) that last drew into or loaded from each image
++    // D59 (nexus): all slots taken, the image unused for longest gives its
++    // slot (was a rotation: on the console Stadium 2's 14 cup labels and two
++    // portraits filled the 16, and the battle's images rotated onto the 1P
++    // portrait's slot, which then read RDRAM: an empty 1P panel).
++    int rtt_victim() {
++        int v = 0;
++        for (int i = 1; i < kMaxRtt; i++) if (rtt_used[i] < rtt_used[v]) v = i;
++        return v;
++    }
+     int cur_rtt = -1;                   // the image the current colour image draws into, or -1
+     uint32_t list_seq = 0;              // display lists run so far
+ 
+@@ -1414,20 +1425,22 @@
+         // A framebuffer the VI presents is on screen wherever it lives
+         // (Dinosaur Planet keeps its 640x480 front-end buffers in patch RAM).
+         if (is_presented_fb(a)) return -1;
++        if (full_width_on_screen && width == (uint32_t)screen_w) return -1;   // RenderDesc::full_width_on_screen
+         if (!rtt_enabled) {
+             if (!frame_copy || width == (uint32_t)screen_w || width == 0) return -1;
+             // A copy target: one texture per address and width (Goemon draws
+             // an 8-wide and a 256-wide image at one address, in memory that
+             // does not overlap, but would in one texture).
+             for (int i = 0; i < rtt_count; i++) {
+-                if (rtt_images[i].addr == a && rtt_images[i].width == width) { rtt_list[i] = list_seq; return i; }
++                if (rtt_images[i].addr == a && rtt_images[i].width == width) { rtt_list[i] = list_seq; rtt_used[i] = list_seq; return i; }
+             }
+-            int i = rtt_count < kMaxRtt ? rtt_count++ : (rtt_next++ % kMaxRtt);
++            int i = rtt_count < kMaxRtt ? rtt_count++ : rtt_victim();
+             rtt_images[i].addr = a;
+             rtt_images[i].width = (uint16_t)width;
+             rtt_images[i].pot_w = pot16(width);
+             rtt_images[i].pot_h = pot16((uint32_t)screen_h);
+             rtt_list[i] = list_seq;
++            rtt_used[i] = list_seq;
+             return i;
+         }
+         // Known once two framebuffers have been presented (a double-buffered
+@@ -1440,14 +1453,16 @@
+                     rtt_images[i].width = (uint16_t)width;
+                     rtt_images[i].pot_w = pot16(width);
+                 }
++                rtt_used[i] = list_seq;
+                 return i;
+             }
+         }
+-        int i = rtt_count < kMaxRtt ? rtt_count++ : (rtt_next++ % kMaxRtt);
++        int i = rtt_count < kMaxRtt ? rtt_count++ : rtt_victim();
+         rtt_images[i].addr = a;
+         rtt_images[i].width = (uint16_t)width;
+         rtt_images[i].pot_w = pot16(width);
+         rtt_images[i].pot_h = pot16((uint32_t)screen_h);
++        rtt_used[i] = list_seq;
+         return i;
+     }
+     static uint16_t pot16(uint32_t v) { uint32_t p = 8; while (p < v && p < 1024) p <<= 1; return (uint16_t)p; }
+@@ -1906,16 +1921,27 @@
+         // With sample_drawn_frame a block load of whole rows of an image
+         // reads it too (the rims load their strips with LOADBLOCK), but only
+         // an image drawn by this list: the memory is the game's to reuse.
+-        if ((rtt_enabled || frame_copy) && !d.snapshot && !d.frame && (!best->block || frame_copy) && tl.siz == 2) {
++        // D36: with render_to_texture a block load reads it as well (Pokemon
++        // Stadium 2's 32-wide battle portraits): before, it read RDRAM, which
++        // the GPU never writes, and drew noise.
++        if ((rtt_enabled || frame_copy) && !d.snapshot && !d.frame && tl.siz == 2) {
+             const uint32_t row = best->block ? pitch : best->pitch;
+             for (int i = 0; i < rtt_count; i++) {
+                 const RttImage& img = rtt_images[i];
++                static int d36_logged = 0;   // D36 diag: loads inside an off-screen image
++                if (d36_logged < 16 && d.addr >= img.addr && d.addr < img.addr + (uint32_t)img.width * 2 * img.pot_h) {
++                    d36_logged++;
++                    fprintf(stderr, "rt64-3ds: D36 load %06x in rtt %d (img %06x w%u): block %d row %u fmt %u siz %u tile %dx%d\n",
++                            d.addr & 0xFFFFFF, i, img.addr & 0xFFFFFF, (unsigned)img.width, best->block ? 1 : 0, row,
++                            (unsigned)tl.fmt, (unsigned)tl.siz, w, h);
++                }
+                 if (!rtt_enabled && rtt_list[i] != list_seq) continue;
+-                if (d.addr >= img.addr && d.addr < img.addr + (uint32_t)img.width * 2 * img.pot_h && row == (uint32_t)img.width * 2) {
+-                    d.rtt = (int8_t)i;
+-                    break;
++                if (d.addr >= img.addr && d.addr < img.addr + (uint32_t)img.width * 2 * img.pot_h && row == (uint32_t)img.width * 2 &&
++                    (d.rtt < 0 || img.addr > rtt_images[d.rtt].addr)) {
++                    d.rtt = (int8_t)i;   // D36: the nearest image below the load (images 0x880 apart overlap in 512 rows)
+                 }
+             }
++            if (d.rtt >= 0) rtt_used[d.rtt] = list_seq;   // D59
+         }
+         d.tlut_mode = (othermode_h >> 14) & 3;
+         // With the TLUT on, the RDP looks every 4- and 8-bit texel up in the
+@@ -2906,7 +2932,7 @@
+             }
+         }
+         uint8_t p = flags & 0xFF;
+-        if (gbi == Gbi::F3DEX) p = (uint8_t)(((p & 1) ? 4 : 0) | (p & 2) | ((p & 4) ? 1 : 0));   // GBI1: projection 1, push 4
++        if (gbi != Gbi::F3DEX2) p = (uint8_t)(((p & 1) ? 4 : 0) | (p & 2) | ((p & 4) ? 1 : 0));   // GBI1: projection 1, push 4
+         apply_matrix(m, p);
+     }
+ 
+@@ -3394,14 +3420,20 @@
+                     goto op_movemem;
+                 }
+                 case kF3dexLow | F3DEX_G_VTX: {
++                    if (gbi == Gbi::F3D) {   // Fast3D: (n-1) em 20..23, v0 em 16..19
++                        load_vertices(seg(w1), (int)((w0 >> 20) & 0xF) + 1, (int)((w0 >> 16) & 0xF));
++                        break;
++                    }
+                     const uint32_t n = (w0 >> 10) & 0x3F, v0 = (w0 >> 17) & 0x7F;
+                     load_vertices(seg(w1), (int)n, (int)((v0 + n) & 0x7F) - (int)n);
+                     break;
+                 }
+                 case kF3dexLow | F3DEX_G_DL: op = G_DL; goto op_dl;
+                 case F3DEX_G_LOAD_UCODE: break;
+-                case F3DEX_G_BRANCH_Z: op = G_BRANCH_Z; goto op_branch_z;
++                case F3DEX_G_BRANCH_Z: if (gbi == Gbi::F3D) break;   // Fast3D: 0xB0 nao existe
++                    op = G_BRANCH_Z; goto op_branch_z;
+                 case F3DEX_G_TRI2: case F3DEX_G_QUAD:
++                    if (gbi == Gbi::F3D) break;   // Fast3D: 0xB1 nao existe; 0xB5 = G_LINE3D (o jogo nao desenha linhas)
+                     // TRI2: two index triples (x2), as F3DEX2's. gSP1Quadrangle:
+                     // four indices (x2) in w1, drawn as a, b, c and a, c, d.
+                     // (L3DEX's G_LINE3D shares QUAD's number; Banjo draws no lines.)
+@@ -3415,10 +3447,15 @@
+                     }
+                     break;
+                 case F3DEX_G_TRI1:
+-                    // GBI1 carries the indices (x2) in w1.
++                    // GBI1 carries the indices (x2) in w1; Fast3D, x10.
++                    if (gbi == Gbi::F3D) {
++                        emit_tri(((w1 >> 16) & 0xFF) / 10, ((w1 >> 8) & 0xFF) / 10, (w1 & 0xFF) / 10);
++                        break;
++                    }
+                     emit_tri(((w1 >> 16) & 0xFF) / 2, ((w1 >> 8) & 0xFF) / 2, (w1 & 0xFF) / 2);
+                     break;
+-                case F3DEX_G_MODIFYVTX: op = G_MODIFYVTX; goto op_modifyvtx;   // same layout
++                case F3DEX_G_MODIFYVTX: if (gbi == Gbi::F3D) break;   // Fast3D: 0xB2 = G_RDPHALF_CONT
++                    op = G_MODIFYVTX; goto op_modifyvtx;   // same layout
+                 case F3DEX_G_RDPHALF_1: rdphalf1 = w1; break;
+                 case F3DEX_G_RDPHALF_2: rdphalf2 = w1; break;
+                 case F3DEX_G_CLEARGEOMETRYMODE: geometry_mode &= ~f3dex_geometry_bits(w1); break;
+@@ -3561,7 +3598,7 @@
+         // (Goemon's shop armour and Ebisumaru's hammer: texgen with no
+         // gSPLookAt) has F3DEX's, not the last list's. F3DEX 1.21 and 1.23
+         // keep X (0, 127, 0) and Y (127, 0, 0); F3DEX2's data has none.
+-        if (gbi == Gbi::F3DEX) {
++        if (gbi != Gbi::F3DEX2) {
+             lookat[0][0] = 0.0f; lookat[0][1] = 127.0f; lookat[0][2] = 0.0f;
+             lookat[1][0] = 127.0f; lookat[1][1] = 0.0f; lookat[1][2] = 0.0f;
+             ldir_dirty = true;
+@@ -3615,8 +3652,8 @@
+     const uint32_t addr = origin & kRdramMask;
+     if (addr == 0) return;
+     for (uint32_t o : impl_->vi_origins) if (o == addr) return;
+-    impl_->vi_origins[impl_->vi_origin_next++ & 3] = addr;
+-    if (impl_->vi_origin_next <= 6) fprintf(stderr, "rt64-3ds: VI origin %08x noted (a presented framebuffer ends a line or two below it)\n", addr);
++    impl_->vi_origins[impl_->vi_origin_next++ & 15] = addr;
++    if (impl_->vi_origin_next <= 24) fprintf(stderr, "rt64-3ds: VI origin %08x noted #%d (a presented framebuffer ends a line or two below it)\n", addr, impl_->vi_origin_next);
+ }
+ 
+ bool Interpreter::run(uint32_t data_ptr, FrameRecord& out) {
+@@ -4044,9 +4081,10 @@
+ void Interpreter::set_eye_cull(float m) { g_eye_cull = m > 0.0f ? m : 0.0f; }
+ void Interpreter::set_gbi(Gbi gbi) {
+     impl_->gbi = gbi;
+-    impl_->op_table = gbi == Gbi::F3DEX ? kF3dexOp.v : kF3dex2Op.v;
++    impl_->op_table = gbi != Gbi::F3DEX2 ? kF3dexOp.v : kF3dex2Op.v;
+ }
+ void Interpreter::set_render_to_texture(bool on) { impl_->rtt_enabled = on; }
++void Interpreter::set_full_width_on_screen(bool on) { impl_->full_width_on_screen = on; }
+ void Interpreter::set_sample_drawn_frame(bool on) { impl_->frame_copy = on; }
+ void Interpreter::set_primary_world_instance(bool on) { impl_->inst_track = on; }
+ void Interpreter::set_unify_world_depth(bool on) { impl_->unify_depth = on; impl_->update_depth_terms(); }
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=OpenDSP' '--exclude=GamepadMotionHelpers' a/src/renderer/rt64_3ds_dl.h b/src/renderer/rt64_3ds_dl.h
+--- a/src/renderer/rt64_3ds_dl.h	2026-11-12 00:24:56.000000000 -0400
++++ b/src/renderer/rt64_3ds_dl.h	2026-11-20 12:18:57.160567996 -0400
+@@ -118,6 +118,7 @@
+     // Draw off-screen colour images into textures of their own instead of
+     // dropping them (see FrameRecord::rtts).
+     void set_render_to_texture(bool on);
++    void set_full_width_on_screen(bool on);
+     // RenderDesc::sample_drawn_frame: loads from the colour image being
+     // drawn, after draws went into it, sample the frame drawn so far
+     // (TexDesc::frame, FrameRecord::frame_sample_last), and images of
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=OpenDSP' '--exclude=GamepadMotionHelpers' a/src/renderer/rt64_3ds_record.h b/src/renderer/rt64_3ds_record.h
+--- a/src/renderer/rt64_3ds_record.h	2026-11-12 00:24:56.000000000 -0400
++++ b/src/renderer/rt64_3ds_record.h	2026-11-20 20:14:03.438813126 -0400
+@@ -179,7 +179,14 @@
+     uint16_t width = 0;
+     uint16_t pot_w = 0, pot_h = 0;
+ };
+-constexpr int kMaxRtt = 4;
++// D36b (nexus): 16 (was 4). Pokemon Stadium 2 keeps more off-screen images
++// alive than 4: ten 118-wide labels on the team entry screen, the battle's
++// two portraits and its three new 320-wide framebuffers (drawn while the
++// screen was still 640 wide). With 4 slots, round robin, the framebuffers
++// took the 1P portrait's slot (it then read RDRAM: noise). A slot costs
++// VRAM only once drawn into; D36c frees the least recently used one when a
++// target fails for VRAM.
++constexpr int kMaxRtt = 16;
+ // Storage buffers the game copies presented frames into, each with a GPU copy
+ // of its own (Dinosaur Planet's effects keep two and the pause a third).
+ constexpr int kMaxSnapshots = 4;
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=OpenDSP' '--exclude=GamepadMotionHelpers' a/src/renderer/rt64_3ds_stereo.cpp b/src/renderer/rt64_3ds_stereo.cpp
+--- a/src/renderer/rt64_3ds_stereo.cpp	2026-11-12 00:24:56.000000000 -0400
++++ b/src/renderer/rt64_3ds_stereo.cpp	2026-11-22 12:14:48.020146989 -0400
+@@ -276,6 +276,58 @@
+     return true;
+ }
+ 
++bool edge_bar(const DrawRecord& d, const Vtx3ds* verts, const ScreenGeometry& geo) {
++    if (d.kind != DrawRecord::Tris || d.count == 0 || d.count > 6 || d.rtt >= 0 || d.screen != 0) return false;
++    if (d.tex[0].valid || d.tex[1].valid) return false;
++    float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
++    for (uint32_t i = d.first; i < d.first + d.count; i++) {
++        const Vtx3ds& v = verts[i];
++        if (!(v.w > 0.0f)) return false;
++        const float x = v.x / v.w, y = v.y / v.w;
++        x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y);
++    }
++    const float w = (float)geo.w, h = (float)geo.h;
++    if (x1 - x0 > kEdgeBarWidth || y1 - y0 < 0.9f * h) return seam_hbar(d, verts, geo);   // D65 [Nexus]
++    const bool left = x0 >= -kEdgeBarWidth && x1 <= kEdgeBarWidth;
++    const bool right = x0 >= w - kEdgeBarWidth && x1 <= w + kEdgeBarWidth;
++    if (left || right) return true;
++    return seam_bar(d, verts, geo);
++}
++
++bool seam_bar(const DrawRecord& d, const Vtx3ds* verts, const ScreenGeometry& geo) {
++    // Exactly the wipe's bar: two triangles, untextured, black vertices,
++    // 1.5 to 2.5 pixels wide, the frame's whole height, inside the frame.
++    if (d.kind != DrawRecord::Tris || d.count != 6 || d.rtt >= 0 || d.screen != 0) return false;
++    if (d.tex[0].valid || d.tex[1].valid) return false;
++    float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
++    for (uint32_t i = d.first; i < d.first + d.count; i++) {
++        const Vtx3ds& v = verts[i];
++        if (!(v.w > 0.0f) || v.r > 8 || v.g > 8 || v.b > 8) return false;
++        const float x = v.x / v.w, y = v.y / v.w;
++        x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y);
++    }
++    const float w = (float)geo.w, h = (float)geo.h;
++    if (x1 - x0 < 1.5f || x1 - x0 > 2.5f || y0 > 0.5f || y1 < h - 0.5f) return false;
++    return x0 >= kEdgeBarWidth && x1 <= w - kEdgeBarWidth;
++}
++
++bool seam_hbar(const DrawRecord& d, const Vtx3ds* verts, const ScreenGeometry& geo) {
++    // D65 [Nexus]: exactly the split's bar: two triangles, untextured, black vertices,
++    // 1.5 to 2.5 pixels tall, the frame's whole width, inside the frame.
++    if (d.kind != DrawRecord::Tris || d.count != 6 || d.rtt >= 0 || d.screen != 0) return false;
++    if (d.tex[0].valid || d.tex[1].valid) return false;
++    float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
++    for (uint32_t i = d.first; i < d.first + d.count; i++) {
++        const Vtx3ds& v = verts[i];
++        if (!(v.w > 0.0f) || v.r > 8 || v.g > 8 || v.b > 8) return false;
++        const float x = v.x / v.w, y = v.y / v.w;
++        x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y);
++    }
++    const float w = (float)geo.w, h = (float)geo.h;
++    if (y1 - y0 < 1.5f || y1 - y0 > 2.5f || x0 > 0.5f || x1 < w - 0.5f) return false;
++    return y0 >= kEdgeBarWidth && y1 <= h - kEdgeBarWidth;
++}
++
+ bool rect_covers_frame(const DrawRecord& d, const Vtx3ds* verts, int frame_w, int frame_h) {
+     float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+     for (uint32_t i = d.first; i < d.first + d.count; i++) {
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=OpenDSP' '--exclude=GamepadMotionHelpers' a/src/renderer/rt64_3ds_stereo.h b/src/renderer/rt64_3ds_stereo.h
+--- a/src/renderer/rt64_3ds_stereo.h	2026-11-12 00:24:56.000000000 -0400
++++ b/src/renderer/rt64_3ds_stereo.h	2026-11-22 12:14:48.019852489 -0400
+@@ -108,6 +108,22 @@
+ constexpr float kTintQuadMargin = 12.0f;
+ bool stretch_tint_quad(const DrawRecord& d, Vtx3ds* verts, const ScreenGeometry& geo);
+ 
++// RenderDesc::drop_edge_bars: triangles (at most two), untextured, on the
++// screen, whose bounds are at most kEdgeBarWidth N64 pixels wide, lie
++// within that of the frame's left or right edge, and cover at least
++// nine tenths of its height.
++constexpr float kEdgeBarWidth = 4.0f;
++bool edge_bar(const DrawRecord& d, const Vtx3ds* verts, const ScreenGeometry& geo);
++// D64 (nexus): Pokemon Stadium 2's camera wipe draws that bar at the seam
++// of its two halves too, so it crosses the frame. edge_bar also takes this
++// exact bar (two triangles, black vertices, 1.5-2.5 px wide, the frame's
++// whole height) anywhere inside the frame.
++bool seam_bar(const DrawRecord& d, const Vtx3ds* verts, const ScreenGeometry& geo);
++// D65 (nexus): the same bar lying down at the seam of the battle's top/bottom split:
++// two triangles, untextured, black vertices, 1.5-2.5 px tall, the frame's whole width,
++// away from its top and bottom. edge_bar takes it too.
++bool seam_hbar(const DrawRecord& d, const Vtx3ds* verts, const ScreenGeometry& geo);
++
+ // Positive view distance of a depth sample z' (= (ndc z + 1) / 2) under the
+ // world projection's m[2][2] and m[3][2]; <= 0 when invalid.
+ float view_depth(float zp, float m22, float m32);
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=OpenDSP' '--exclude=GamepadMotionHelpers' a/src/renderer/rt64_3ds_tev.cpp b/src/renderer/rt64_3ds_tev.cpp
+--- a/src/renderer/rt64_3ds_tev.cpp	2026-11-12 00:24:56.000000000 -0400
++++ b/src/renderer/rt64_3ds_tev.cpp	2026-11-20 18:10:30.926596697 -0400
+@@ -230,6 +230,21 @@
+     }
+ 
+     int cycles = (cyc == 1) ? 2 : 1;
++    if (cycles == 2 && d.tex[1].valid) {
++        // D46 (nexus): in 2-cycle mode the RDP's second cycle reads its
++        // TEXEL0 input from texel 1 and TEXEL1 from texel 0 (angrylion moves
++        // texel1 into texel0 between the cycles). Pokemon Stadium 2's names
++        // take the glyph's shape from TEXEL1 alpha in cycle 2 (cc 517e02
++        // 3f55ffff, glyph in tile 0, an I8 bar in tile 1): unswapped, every
++        // letter was the bar. Only with a second texture loaded, so a draw
++        // with one texture keeps reading it.
++        for (Src* s : { &a1, &b1, &c1, &d1, &Aa1, &Ab1, &Ac1, &Ad1 }) {
++            if (*s == S_TEX0) *s = S_TEX1;
++            else if (*s == S_TEX1) *s = S_TEX0;
++            else if (*s == S_TEX0_A) *s = S_TEX1_A;
++            else if (*s == S_TEX1_A) *s = S_TEX0_A;
++        }
++    }
+     for (int cy = 0; cy < cycles; cy++) {
+         Op rgb[2], alpha[2];
+         auto fr = [&](Src s) { return fold_const(s, false, k); };
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=OpenDSP' '--exclude=GamepadMotionHelpers' a/src/renderer/rt64_3ds_types.h b/src/renderer/rt64_3ds_types.h
+--- a/src/renderer/rt64_3ds_types.h	2026-11-12 00:24:56.000000000 -0400
++++ b/src/renderer/rt64_3ds_types.h	2026-11-30 08:59:52.807452089 -0400
+@@ -9,7 +9,7 @@
+ 
+ // The game's display-list encoding: F3DEX2 (DK64) or F3DEX 1.x, the GBI1
+ // family (Banjo-Kazooie). The RDP commands are the same in both.
+-enum class Gbi : uint8_t { F3DEX2, F3DEX };
++enum class Gbi : uint8_t { F3DEX2, F3DEX, F3D };   // F3D: gspFast3D original (Mischief Makers)
+ 
+ // A texture's shape as its tile describes it: texels across and down, the
+ // G_IM_FMT_ format and G_IM_SIZ_ size (RenderDesc::aim_texture_shapes).
