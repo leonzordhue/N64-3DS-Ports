@@ -2,7 +2,9 @@
 
 Port nativo do **Pokémon Stadium 2 (N64, versão americana)** para o **New Nintendo 3DS**, feito com recompilação estática ([N64: Recompiled](https://github.com/N64Recomp/N64Recomp)) e o runtime [rt64-3ds](https://github.com/oneup03/rt64-3ds). Não é um emulador: o código do jogo foi traduzido para rodar direto no processador do 3DS.
 
-### [Baixe a versão mais recente aqui](https://github.com/leonzordhue/N64-3DS-Ports/releases/tag/v0.8)
+### [Baixe a versão estável (v0.7n) aqui](https://github.com/leonzordhue/N64-3DS-Ports/releases/tag/v0.7n)
+
+> **v0.8 em teste:** GB Tower nativa (60 fps, Super Game Boy, filtros, tela grande, 2x). Os controles e a GB Tower descritos abaixo valem para a v0.8; na v0.7n a GB Tower é a antiga.
 
 > **Este repositório e os releases NÃO contêm a ROM nem nenhum arquivo do jogo.**
 > Você precisa ter a sua própria cópia do Pokémon Stadium 2 (cartucho americano) e gerar a ROM dele.
@@ -63,7 +65,7 @@ Para conferir no Windows (PowerShell): `Get-FileHash stadium2.z64 -Algorithm SHA
 Escolha **um** dos dois formatos do release:
 
 ### Opção A: `.cia` (aparece no menu HOME, recomendado)
-1. Baixe `PokemonStadium2-3DS.cia` na [página de releases](https://github.com/leonzordhue/N64-3DS-Ports/releases/tag/v0.8).
+1. Baixe `PokemonStadium2-3DS.cia` na [página de releases](https://github.com/leonzordhue/N64-3DS-Ports/releases/tag/v0.7n).
 2. Copie para qualquer pasta do cartão SD (ex.: `sdmc:/cias/`).
 3. No 3DS, abra o **FBI**, vá em *SD → cias*, selecione o arquivo e escolha **Install CIA**.
 
