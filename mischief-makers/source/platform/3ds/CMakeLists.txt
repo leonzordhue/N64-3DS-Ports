@@ -68,4 +68,6 @@ add_3dsx(MischiefMakers3DS TITLE "Mischief Makers" DESCRIPTION "Mischief Makers 
 # Sem banner proprio: o padrao do rt64-3ds. UNIQUEID livre, diferente dos outros ports.
 include("${RT64_3DS_DIR}/cmake/Cia.cmake")
 add_cia(MischiefMakers3DS RSF "${RT64_3DS_DIR}/cia/template.rsf" TITLE "Mischief Makers" PRODUCT "MSMK-3DS" UNIQUEID 0xF5D31
-        ICON "${CMAKE_CURRENT_LIST_DIR}/icon.png" DESCRIPTION "Mischief Makers Recompiled - New 3DS")
+        ICON "${CMAKE_CURRENT_LIST_DIR}/icon.png" DESCRIPTION "Mischief Makers Recompiled - New 3DS"
+        # Banner: arte original (scripts/gerar_banner.py); jingle do rt64-3ds, como no Stadium 2.
+        BANNER_PNG "${CMAKE_CURRENT_LIST_DIR}/cia/banner.png" BANNER_WAV "${RT64_3DS_DIR}/cia/banner.wav")
