@@ -45,7 +45,7 @@ Port nativo do **Mischief Makers (N64, versão americana 1.1)** para o **New Nin
 
 ## Problemas conhecidos
 
-* Algumas linhas finas aparecem em cenas específicas (sala do professor, horizonte da fase 1, topo da tela na abertura). Em investigação.
+* Nenhum confirmado na v0.6. A v0.6 corrigiu as linhas amarelas na sala do professor, a linha escura no horizonte (modo cópia do RDP agora sem filtro) e a faixa no topo da tela durante os logos (rascunho de paleta que a TV escondia).
 
 ## Compilando
 

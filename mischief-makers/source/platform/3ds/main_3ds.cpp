@@ -102,6 +102,7 @@ int main(int argc, char** argv) {
     // juntam ao preto das laterais da tela.
     desc.render.fix_rect_lr = false;
     desc.render.keep_4x3 = true;              // corta o que passa dos 320 px, como o N64 (scripts/patch_rt64_4x3.py)
+    desc.render.crop_top_rows = 4;            // rascunho de paleta no topo do frame (scripts/patch_rt64_copy_crop.py)
     desc.render.early_drawn = true;
     // aspMain do SDK 2.0 = libaudio ABI 1: o interpretador aspmain_hle.cpp do rt64-3ds (Goemon) roda no ARM11
     // bem mais rapido que o RSPRecomp escalar. MM_AUDIO_DIFF compara os dois comando a comando.
