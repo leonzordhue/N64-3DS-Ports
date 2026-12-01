@@ -1,3 +1,15 @@
+diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=OpenDSP' '--exclude=GamepadMotionHelpers' a/cia/template.rsf b/cia/template.rsf
+--- a/cia/template.rsf	2026-11-12 00:24:56.000000000 -0400
++++ b/cia/template.rsf	2026-12-01 09:57:55.882307600 -0400
+@@ -19,7 +19,7 @@
+ BasicInfo:
+   Title                   : "@TITLE@"
+   ProductCode             : "@PRODUCT@"
+-  Logo                    : Homebrew
++  Logo                    : Nintendo
+ 
+ TitleInfo:
+   Category                : Application
 diff -ruN '--exclude=.git' '--exclude=*.antes*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=*.com-*' '--exclude=*.pre-*' '--exclude=*.bak' '--exclude=build*' '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=OpenDSP' '--exclude=GamepadMotionHelpers' a/src/platform/input_hid.cpp b/src/platform/input_hid.cpp
 --- a/src/platform/input_hid.cpp	2026-11-12 00:24:56.000000000 -0400
 +++ b/src/platform/input_hid.cpp	2026-11-23 10:49:39.967526784 -0400
